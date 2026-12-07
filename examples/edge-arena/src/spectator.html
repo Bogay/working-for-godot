@@ -1,0 +1,915 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Edge Arena — Godot 4 @rpc on Cloudflare Workers</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #090d16;
+      --panel: #111827;
+      --panel-alt: #162033;
+      --border: #25334d;
+      --text: #e5ecf6;
+      --muted: #8ea3c4;
+      --accent: #38bdf8;
+      --gold: #fbbf24;
+      --green: #34d399;
+      --danger: #f87171;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      background: radial-gradient(circle at top left, #12203b 0%, var(--bg) 55%);
+      color: var(--text);
+      font-family: var(--font-sans);
+      line-height: 1.45;
+      padding: clamp(0.75rem, 1.8vw, 1.5rem);
+    }
+
+    .app-wrap {
+      max-width: 1280px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem 1.25rem;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0.9rem 1.15rem;
+    }
+
+    .title-group h1 {
+      margin: 0;
+      font-size: clamp(1.15rem, 1rem + 1vw, 1.65rem);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .title-group p {
+      margin: 0.15rem 0 0;
+      color: var(--muted);
+      font-size: clamp(0.82rem, 0.78rem + 0.2vw, 0.94rem);
+    }
+
+    .room-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.35rem 0.7rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      font-size: 0.82rem;
+      font-weight: 600;
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--gold);
+    }
+
+    .status-pill.live .status-dot {
+      background: var(--green);
+      box-shadow: 0 0 8px var(--green);
+    }
+
+    .status-pill.error .status-dot {
+      background: var(--danger);
+    }
+
+    input[type="text"] {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.45rem 0.7rem;
+      font-family: var(--font-mono);
+      font-size: 0.88rem;
+      width: 11rem;
+    }
+
+    button, .btn {
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      text-decoration: none;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 0.46rem 0.8rem;
+      font-size: 0.85rem;
+      font-weight: 600;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+
+    button:hover, .btn:hover {
+      background: #1d2a42;
+      border-color: #3a517a;
+    }
+
+    button.primary, .btn.primary {
+      background: #0284c7;
+      border-color: #38bdf8;
+      color: #ffffff;
+    }
+
+    button.primary:hover, .btn.primary:hover {
+      background: #0369a1;
+    }
+
+    button.danger:hover {
+      border-color: var(--danger);
+      color: #fecaca;
+    }
+
+    .telemetry {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+      gap: 0.65rem;
+    }
+
+    .stat-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.6rem 0.85rem;
+    }
+
+    .stat-label {
+      color: var(--muted);
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .stat-val {
+      margin-top: 0.15rem;
+      font-family: var(--font-mono);
+      font-size: clamp(1rem, 0.9rem + 0.4vw, 1.25rem);
+      font-weight: 700;
+    }
+
+    .layout-shell {
+      container-type: inline-size;
+      container-name: workspace;
+    }
+
+    .arena-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.75fr) minmax(270px, 0.95fr);
+      gap: 1rem;
+      align-items: start;
+    }
+
+    @container workspace (max-width: 900px) {
+      .arena-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0.9rem;
+    }
+
+    .arena-stage {
+      content-visibility: auto;
+      contain-intrinsic-size: auto none auto 500px;
+      position: relative;
+      width: 100%;
+      aspect-ratio: 8 / 5;
+      border-radius: 10px;
+      overflow: hidden;
+      background: #070b13;
+      border: 1px solid #22304a;
+    }
+
+    canvas#arenaCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .stage-footer {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem;
+      margin-top: 0.75rem;
+    }
+
+    .action-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    .connect-box {
+      margin-top: 0.75rem;
+      padding: 0.75rem;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+    }
+
+    .cmd-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .cmd-row code {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: #bae6fd;
+      overflow-x: auto;
+      white-space: nowrap;
+      padding: 0.2rem 0;
+    }
+
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+
+    .section-title {
+      margin: 0 0 0.6rem;
+      font-size: 0.92rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+
+    .leaderboard {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+
+    .lb-empty {
+      color: var(--muted);
+      font-size: 0.86rem;
+      padding: 0.4rem 0;
+    }
+
+    .lb-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      padding: 0.45rem 0.65rem;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 0.88rem;
+    }
+
+    .lb-left {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      min-width: 0;
+    }
+
+    .swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .player-name {
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .badge {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      padding: 0.1rem 0.35rem;
+      border-radius: 4px;
+      flex-shrink: 0;
+      border: 1px solid transparent;
+    }
+
+    .badge.godot {
+      background: rgba(56, 189, 248, 0.15);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #7dd3fc;
+    }
+
+    .badge.bot {
+      background: rgba(251, 191, 36, 0.15);
+      border-color: rgba(251, 191, 36, 0.4);
+      color: #fde68a;
+    }
+
+    .lb-score {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      color: var(--gold);
+    }
+
+    .event-feed {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+      max-height: 220px;
+      overflow-y: auto;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: #cbd5e1;
+    }
+
+    .event-item {
+      padding: 0.3rem 0.45rem;
+      background: var(--bg);
+      border-radius: 6px;
+      border: 1px solid #1c273d;
+    }
+  </style>
+</head>
+<body>
+  <div class="app-wrap">
+    <header class="topbar">
+      <div class="title-group">
+        <h1>Edge Arena — Godot 4 <code>@rpc</code> Live Spectator</h1>
+        <p>Authoritative 20 Hz Godot SceneTree running inside a Cloudflare Durable Object</p>
+      </div>
+      <div class="room-controls">
+        <span id="statusPill" class="status-pill">
+          <span class="status-dot"></span>
+          <span id="statusText">Connecting…</span>
+        </span>
+        <input id="roomInput" type="text" maxlength="32" aria-label="Room Name" placeholder="arena-1" />
+        <button id="switchRoomBtn" type="button">Switch Room</button>
+        <a id="playWebBtn" class="btn primary" href="/play/?room=arena-1">Play in Browser</a>
+      </div>
+    </header>
+
+    <section class="telemetry" aria-label="Arena Telemetry">
+      <div class="stat-card">
+        <div class="stat-label">Room</div>
+        <div id="statRoom" class="stat-val">arena-1</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">WASM Cold Init</div>
+        <div id="statInit" class="stat-val">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Server Tick</div>
+        <div id="statTick" class="stat-val">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Godot Peers</div>
+        <div id="statPeers" class="stat-val">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">AI Bots</div>
+        <div id="statBots" class="stat-val">0</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Spectators</div>
+        <div id="statSpectators" class="stat-val">1</div>
+      </div>
+    </section>
+
+    <div class="layout-shell">
+      <main class="arena-grid">
+        <section class="card">
+          <div id="arenaStage" class="arena-stage">
+            <canvas id="arenaCanvas" width="800" height="500"></canvas>
+          </div>
+          <div class="stage-footer">
+            <div class="action-row">
+              <button id="addBotBtn" class="primary" type="button">+ Add Bot</button>
+              <button id="clearBotsBtn" type="button">Clear Bots</button>
+              <button id="resetBtn" class="danger" type="button">Reset Scores</button>
+            </div>
+            <span style="color: var(--muted); font-size: 0.8rem;">Gold coins = +3 pts • Regular = +1 pt</span>
+          </div>
+          <div class="connect-box">
+            <div class="cmd-row">
+              <code id="wsUrlCode"></code>
+              <button id="copyWsBtn" type="button">Copy WS URL</button>
+            </div>
+            <div class="cmd-row">
+              <code id="cliCmdCode"></code>
+              <button id="copyCliBtn" type="button">Copy Godot CLI</button>
+            </div>
+          </div>
+        </section>
+
+        <aside class="sidebar">
+          <section class="card">
+            <h2 class="section-title">Leaderboard</h2>
+            <ul id="leaderboard" class="leaderboard">
+              <li class="lb-empty">No players in arena yet. Add a bot or connect a Godot client!</li>
+            </ul>
+          </section>
+
+          <section class="card">
+            <h2 class="section-title">Arena Events</h2>
+            <ul id="eventFeed" class="event-feed"></ul>
+          </section>
+        </aside>
+      </main>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const PALETTE = [
+        "#38bdf8",
+        "#34d399",
+        "#f472b6",
+        "#a78bfa",
+        "#fb7185",
+        "#22d3ee",
+        "#facc15",
+        "#fb923c",
+      ];
+
+      const params = new URLSearchParams(location.search);
+      let currentRoom = sanitizeRoom(params.get("room") || "arena-1");
+
+      const roomInput = document.getElementById("roomInput");
+      const switchRoomBtn = document.getElementById("switchRoomBtn");
+      const playWebBtn = document.getElementById("playWebBtn");
+      const statusPill = document.getElementById("statusPill");
+      const statusText = document.getElementById("statusText");
+      const statRoom = document.getElementById("statRoom");
+      const statInit = document.getElementById("statInit");
+      const statTick = document.getElementById("statTick");
+      const statPeers = document.getElementById("statPeers");
+      const statBots = document.getElementById("statBots");
+      const statSpectators = document.getElementById("statSpectators");
+      const wsUrlCode = document.getElementById("wsUrlCode");
+      const cliCmdCode = document.getElementById("cliCmdCode");
+      const copyWsBtn = document.getElementById("copyWsBtn");
+      const copyCliBtn = document.getElementById("copyCliBtn");
+      const addBotBtn = document.getElementById("addBotBtn");
+      const clearBotsBtn = document.getElementById("clearBotsBtn");
+      const resetBtn = document.getElementById("resetBtn");
+      const leaderboardEl = document.getElementById("leaderboard");
+      const eventFeedEl = document.getElementById("eventFeed");
+      const arenaStage = document.getElementById("arenaStage");
+      const canvas = document.getElementById("arenaCanvas");
+      const ctx = canvas.getContext("2d");
+
+      let ws = null;
+      let reconnectTimer = null;
+      let rafId = 0;
+      let renderPaused = false;
+      let isSkipped = false;
+      let arenaState = null;
+      let lastSnapshotMs = 0;
+      let prevCoins = new Map();
+      const bursts = [];
+      const interpPlayers = new Map();
+
+      function sanitizeRoom(raw) {
+        return (raw || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "arena-1";
+      }
+
+      function getWsScheme() {
+        return location.protocol === "https:" ? "wss:" : "ws:";
+      }
+
+      function updateRoomUi() {
+        roomInput.value = currentRoom;
+        statRoom.textContent = currentRoom;
+        playWebBtn.href = `/play/?room=${encodeURIComponent(currentRoom)}`;
+        const roomWsUrl = `${getWsScheme()}//${location.host}/room/${currentRoom}`;
+        wsUrlCode.textContent = roomWsUrl;
+        cliCmdCode.textContent =
+          `godot --path client -- --url=${roomWsUrl} --name=EdgePlayer --auto-connect`;
+      }
+
+      function setStatus(state, label) {
+        statusPill.className = `status-pill ${state}`;
+        statusText.textContent = label;
+      }
+
+      function flashButton(btn, msg) {
+        const orig = btn.textContent;
+        btn.textContent = msg;
+        setTimeout(() => {
+          btn.textContent = orig;
+        }, 1200);
+      }
+
+      function connectSpectator() {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        if (ws) {
+          ws.onclose = null;
+          ws.close();
+          ws = null;
+        }
+
+        setStatus("", "Connecting…");
+        const spectateUrl = `${getWsScheme()}//${location.host}/spectate/${currentRoom}`;
+        const sock = new WebSocket(spectateUrl);
+        ws = sock;
+
+        sock.addEventListener("open", () => {
+          if (ws !== sock) return;
+          setStatus("live", "Live");
+        });
+
+        sock.addEventListener("message", (ev) => {
+          if (ws !== sock) return;
+          try {
+            const payload = JSON.parse(ev.data);
+            if (payload.type === "snapshot" && payload.state) {
+              applySnapshot(payload);
+            }
+          } catch (_) {
+            // Ignore malformed messages
+          }
+        });
+
+        sock.addEventListener("close", () => {
+          if (ws !== sock) return;
+          setStatus("error", "Reconnecting…");
+          reconnectTimer = setTimeout(connectSpectator, 1200);
+        });
+
+        sock.addEventListener("error", () => {
+          if (ws !== sock) return;
+          setStatus("error", "Error");
+        });
+      }
+
+      function applySnapshot(payload) {
+        const st = payload.state;
+        const now = performance.now();
+        lastSnapshotMs = now;
+
+        if (payload.initMs != null) {
+          statInit.textContent = `${payload.initMs} ms`;
+        }
+        statTick.textContent = String(st.tick ?? 0);
+        statPeers.textContent = String(payload.peers ?? st.human_count ?? 0);
+        statBots.textContent = String(payload.bots ?? st.bot_count ?? 0);
+        statSpectators.textContent = String(payload.spectators ?? 1);
+
+        // Track coin bursts when coins vanish between snapshots
+        const nextCoins = new Map();
+        for (const coin of st.coins || []) {
+          nextCoins.set(coin.id, coin);
+        }
+        for (const [cid, oldCoin] of prevCoins.entries()) {
+          if (!nextCoins.has(cid)) {
+            bursts.push({
+              x: oldCoin.x,
+              y: oldCoin.y,
+              value: oldCoin.value,
+              born: now,
+            });
+          }
+        }
+        prevCoins = nextCoins;
+
+        // Track interpolation targets per player
+        const activeIds = new Set();
+        for (const p of st.players || []) {
+          activeIds.add(p.id);
+          const cur = interpPlayers.get(p.id);
+          if (!cur) {
+            interpPlayers.set(p.id, { x: p.x, y: p.y, targetX: p.x, targetY: p.y });
+          } else {
+            cur.targetX = p.x;
+            cur.targetY = p.y;
+          }
+        }
+        for (const pid of interpPlayers.keys()) {
+          if (!activeIds.has(pid)) {
+            interpPlayers.delete(pid);
+          }
+        }
+
+        arenaState = st;
+        renderLeaderboard(st.players || []);
+        renderEvents(st.events || []);
+
+        if (renderPaused) {
+          drawFrame(now);
+        }
+      }
+
+      function renderLeaderboard(players) {
+        leaderboardEl.replaceChildren();
+        if (!players.length) {
+          const li = document.createElement("li");
+          li.className = "lb-empty";
+          li.textContent = "No players in arena yet. Add a bot or connect a Godot client!";
+          leaderboardEl.appendChild(li);
+          return;
+        }
+        for (const p of players) {
+          const li = document.createElement("li");
+          li.className = "lb-item";
+
+          const left = document.createElement("div");
+          left.className = "lb-left";
+
+          const swatch = document.createElement("span");
+          swatch.className = "swatch";
+          swatch.style.background = PALETTE[p.color_idx % PALETTE.length];
+
+          const nameSpan = document.createElement("span");
+          nameSpan.className = "player-name";
+          nameSpan.textContent = p.name;
+
+          const badge = document.createElement("span");
+          badge.className = `badge ${p.is_bot ? "bot" : "godot"}`;
+          badge.textContent = p.is_bot ? "BOT" : "GODOT";
+
+          left.append(swatch, nameSpan, badge);
+
+          const scoreSpan = document.createElement("span");
+          scoreSpan.className = "lb-score";
+          scoreSpan.textContent = String(p.score);
+
+          li.append(left, scoreSpan);
+          leaderboardEl.appendChild(li);
+        }
+      }
+
+      function renderEvents(events) {
+        eventFeedEl.replaceChildren();
+        const rev = [...events].reverse();
+        for (const ev of rev) {
+          const li = document.createElement("li");
+          li.className = "event-item";
+          li.textContent = `[t:${ev.tick}] ${ev.message}`;
+          eventFeedEl.appendChild(li);
+        }
+      }
+
+      function resizeCanvas() {
+        const rect = arenaStage.getBoundingClientRect();
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.max(320, Math.round(rect.width * dpr));
+        const h = Math.max(200, Math.round(rect.height * dpr));
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+      }
+
+      function drawFrame(now) {
+        const cw = canvas.width;
+        const ch = canvas.height;
+        const aw = arenaState?.arena?.w || 800;
+        const ah = arenaState?.arena?.h || 500;
+        const sx = cw / aw;
+        const sy = ch / ah;
+
+        ctx.clearRect(0, 0, cw, ch);
+        ctx.save();
+        ctx.scale(sx, sy);
+
+        // Background gradient + grid
+        ctx.fillStyle = "#080d18";
+        ctx.fillRect(0, 0, aw, ah);
+
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.08)";
+        ctx.lineWidth = 1;
+        for (let gx = 40; gx < aw; gx += 40) {
+          ctx.beginPath();
+          ctx.moveTo(gx, 0);
+          ctx.lineTo(gx, ah);
+          ctx.stroke();
+        }
+        for (let gy = 40; gy < ah; gy += 40) {
+          ctx.beginPath();
+          ctx.moveTo(0, gy);
+          ctx.lineTo(aw, gy);
+          ctx.stroke();
+        }
+
+        // Coin pickup bursts
+        for (let i = bursts.length - 1; i >= 0; i--) {
+          const b = bursts[i];
+          const age = (now - b.born) / 420;
+          if (age >= 1) {
+            bursts.splice(i, 1);
+            continue;
+          }
+          ctx.beginPath();
+          ctx.arc(b.x, b.y, 10 + age * 26, 0, Math.PI * 2);
+          ctx.strokeStyle = b.value > 1
+            ? `rgba(251, 191, 36, ${1 - age})`
+            : `rgba(52, 211, 153, ${1 - age})`;
+          ctx.lineWidth = 2.5;
+          ctx.stroke();
+        }
+
+        // Coins
+        const coins = arenaState?.coins || [];
+        for (const coin of coins) {
+          const isGold = coin.value > 1;
+          const pulse = 1 + Math.sin(now * 0.006 + coin.id) * 0.14;
+          const r = (isGold ? 13 : 10) * pulse;
+
+          ctx.beginPath();
+          ctx.arc(coin.x, coin.y, r + 4, 0, Math.PI * 2);
+          ctx.fillStyle = isGold ? "rgba(251, 191, 36, 0.18)" : "rgba(52, 211, 153, 0.15)";
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.arc(coin.x, coin.y, r, 0, Math.PI * 2);
+          ctx.fillStyle = isGold ? "#fbbf24" : "#34d399";
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = isGold ? "#fef08a" : "#a7f3d0";
+          ctx.stroke();
+        }
+
+        // Players
+        const players = arenaState?.players || [];
+        const dtSinceSnap = Math.min((now - lastSnapshotMs) / 1000, 0.08);
+        for (const p of players) {
+          const interp = interpPlayers.get(p.id);
+          let rx = p.x;
+          let ry = p.y;
+          if (interp) {
+            const predX = Math.max(16, Math.min(aw - 16, interp.targetX + (p.vx || 0) * dtSinceSnap));
+            const predY = Math.max(16, Math.min(ah - 16, interp.targetY + (p.vy || 0) * dtSinceSnap));
+            interp.x += (predX - interp.x) * 0.38;
+            interp.y += (predY - interp.y) * 0.38;
+            rx = interp.x;
+            ry = interp.y;
+          }
+
+          const color = PALETTE[p.color_idx % PALETTE.length];
+          if (p.dashing) {
+            ctx.beginPath();
+            ctx.arc(rx, ry, 25, 0, Math.PI * 2);
+            ctx.strokeStyle = "rgba(255, 255, 255, 0.65)";
+            ctx.lineWidth = 2.5;
+            ctx.stroke();
+          }
+
+          ctx.beginPath();
+          ctx.arc(rx, ry, 16, 0, Math.PI * 2);
+          ctx.fillStyle = color;
+          ctx.fill();
+          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = p.is_bot ? "#fde68a" : "#ffffff";
+          ctx.stroke();
+
+          ctx.fillStyle = "#080d18";
+          ctx.font = "bold 11px ui-monospace, monospace";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(String(p.score), rx, ry + 0.5);
+
+          ctx.fillStyle = "#e2e8f0";
+          ctx.font = "600 12px ui-sans-serif, system-ui, sans-serif";
+          ctx.fillText(p.name, rx, ry - 24);
+        }
+
+        ctx.restore();
+      }
+
+      function tickLoop(now) {
+        if (renderPaused) {
+          rafId = 0;
+          return;
+        }
+        drawFrame(now);
+        rafId = requestAnimationFrame(tickLoop);
+      }
+
+      function updateRenderPauseState() {
+        const shouldPause = isSkipped || document.hidden;
+        if (shouldPause === renderPaused) {
+          return;
+        }
+        renderPaused = shouldPause;
+        if (!renderPaused && !rafId) {
+          rafId = requestAnimationFrame(tickLoop);
+        } else if (renderPaused && rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      }
+
+      arenaStage.addEventListener("contentvisibilityautostatechange", (event) => {
+        isSkipped = event.skipped;
+        updateRenderPauseState();
+      });
+
+      if (!("contentVisibility" in document.documentElement.style)) {
+        const observer = new IntersectionObserver((entries) => {
+          for (const entry of entries) {
+            isSkipped = !entry.isIntersecting;
+            updateRenderPauseState();
+          }
+        }, { rootMargin: "200px" });
+        observer.observe(arenaStage);
+      }
+
+      document.addEventListener("visibilitychange", updateRenderPauseState);
+
+      if (typeof ResizeObserver !== "undefined") {
+        const ro = new ResizeObserver(resizeCanvas);
+        ro.observe(arenaStage);
+      } else {
+        window.addEventListener("resize", resizeCanvas);
+      }
+
+      switchRoomBtn.addEventListener("click", () => {
+        currentRoom = sanitizeRoom(roomInput.value);
+        const url = new URL(location.href);
+        url.searchParams.set("room", currentRoom);
+        history.replaceState(null, "", url.toString());
+        arenaState = null;
+        prevCoins = new Map();
+        interpPlayers.clear();
+        updateRoomUi();
+        connectSpectator();
+      });
+
+      roomInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          switchRoomBtn.click();
+        }
+      });
+
+      function sendAction(type) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type }));
+        }
+      }
+
+      addBotBtn.addEventListener("click", () => sendAction("add_bot"));
+      clearBotsBtn.addEventListener("click", () => sendAction("clear_bots"));
+      resetBtn.addEventListener("click", () => sendAction("reset"));
+
+      copyWsBtn.addEventListener("click", () => {
+        navigator.clipboard?.writeText(wsUrlCode.textContent);
+        flashButton(copyWsBtn, "Copied!");
+      });
+      copyCliBtn.addEventListener("click", () => {
+        navigator.clipboard?.writeText(cliCmdCode.textContent);
+        flashButton(copyCliBtn, "Copied!");
+      });
+
+      updateRoomUi();
+      resizeCanvas();
+      connectSpectator();
+      rafId = requestAnimationFrame(tickLoop);
+    })();
+  </script>
+</body>
+</html>

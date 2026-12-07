@@ -1,0 +1,106 @@
+#!/usr/bin/env python
+import json
+import os
+import shutil
+
+from methods import get_compiler_version
+from misc.utility.scons_hints import *
+
+Import("env")
+
+workers_files = [
+    "os_workers.cpp",
+    "workers_main.cpp",
+    "workers_multiplayer_peer.cpp",
+]
+
+sys_env = env.Clone()
+
+if len(env["EXPORTED_FUNCTIONS"]):
+    sys_env.Append(LINKFLAGS=["-sEXPORTED_FUNCTIONS=" + repr(sorted(list(set(env["EXPORTED_FUNCTIONS"]))))])
+if len(env["EXPORTED_RUNTIME_METHODS"]):
+    sys_env.Append(LINKFLAGS=["-sEXPORTED_RUNTIME_METHODS=" + repr(sorted(list(set(env["EXPORTED_RUNTIME_METHODS"]))))])
+
+workers_objs = [sys_env.Object(f) for f in workers_files]
+workers_entry_lib = sys_env.StaticLibrary("workers_entry", workers_objs)
+
+build_targets = ["#bin/godot_workers${PROGSUFFIX}.js", "#bin/godot_workers${PROGSUFFIX}.wasm"]
+prog = sys_env.add_program(build_targets, workers_objs)
+
+
+def build_linker_kit(target, source, env):
+    kit_dir = os.path.dirname(str(target[0]))
+    libs_dir = os.path.join(kit_dir, "libs")
+    inc_dir = os.path.join(kit_dir, "include")
+    os.makedirs(libs_dir, exist_ok=True)
+    os.makedirs(inc_dir, exist_ok=True)
+
+    # Copy headers (pure C — no Godot C++ headers needed downstream).
+    shutil.copy2(str(source[0]), os.path.join(inc_dir, "gdextension_interface.h"))
+    shutil.copy2(str(source[1]), os.path.join(inc_dir, "godot_workers_gdextension.h"))
+
+    # Copy all static archives in exact link order.
+    lib_entries = []
+    seen = set()
+    for src in source[2:]:
+        src_path = str(src)
+        if not src_path.endswith(".a") or src_path in seen:
+            continue
+        seen.add(src_path)
+        fname = os.path.basename(src_path)
+        shutil.copy2(src_path, os.path.join(libs_dir, fname))
+        lib_entries.append(f"libs/{fname}")
+
+    cc_ver = get_compiler_version(env)
+    em_ver = f"{cc_ver['major']}.{cc_ver['minor']}.{cc_ver['patch']}"
+
+    # Collect linkflags as a flat list of substituted strings.
+    raw_linkflags = env.Flatten(env.get("LINKFLAGS", []))
+    linkflags = []
+    for f in raw_linkflags:
+        expanded = env.subst(str(f)).strip()
+        if expanded:
+            linkflags.append(expanded)
+
+    raw_ccflags = env.Flatten(env.get("CCFLAGS", []))
+    ccflags = []
+    for f in raw_ccflags:
+        expanded = env.subst(str(f)).strip()
+        if expanded in ("-msimd128", "-flto=thin", "-flto", "-ffunction-sections", "-fdata-sections", "-sSUPPORT_LONGJMP='wasm'"):
+            ccflags.append(expanded)
+
+    manifest = {
+        "schemaVersion": 1,
+        "platform": "workers",
+        "arch": str(env["arch"]),
+        "target": str(env["target"]),
+        "threads": bool(env["threads"]),
+        "lto": str(env["lto"]),
+        "wasmSimd": bool(env["wasm_simd"]),
+        "emscriptenVersion": em_ver,
+        "includeDir": "include",
+        "ccflags": ccflags,
+        "linkflags": linkflags,
+        "libs": lib_entries,
+    }
+    with open(str(target[0]), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+        f.write("\n")
+
+
+kit_sources = [
+    env.File("#core/extension/gdextension_interface.gen.h"),
+    env.File("#platform/workers/godot_workers_gdextension.h"),
+    workers_entry_lib[0],
+]
+for lib in sys_env.Flatten(sys_env.get("LIBS", [])):
+    if str(lib).endswith(".a"):
+        kit_sources.append(lib)
+
+linker_kit_manifest = sys_env.Command(
+    "#bin/linker-kit/linker_kit.json",
+    kit_sources,
+    build_linker_kit,
+)
+sys_env.Alias("linker-kit", linker_kit_manifest)
+sys_env.AlwaysBuild(linker_kit_manifest)

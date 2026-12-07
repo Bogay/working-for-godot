@@ -1,0 +1,14 @@
+default:
+    @just --list
+
+build-client:
+    node scripts/build-web-client.mjs
+
+dev:
+    wrangler dev
+
+deploy:
+    wrangler deploy
+
+test:
+    node test/run_e2e.mjs

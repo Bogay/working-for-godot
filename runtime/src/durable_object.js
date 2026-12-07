@@ -1,0 +1,490 @@
+import { DurableObject } from "cloudflare:workers";
+import { executeAsyncHostCall, handleSyncHostCall } from "./host_bridge.js";
+
+export function sanitizeRoomName(raw, fallback = "default") {
+	return (raw || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || fallback;
+}
+
+export function extractRoomName(pathname, prefix, fallback = "default") {
+	const raw = pathname.slice(prefix.length).split("/")[0] || fallback;
+	return sanitizeRoomName(raw, fallback);
+}
+
+export function polyfillEmscriptenGlobals() {
+	if (typeof globalThis.self === "undefined") {
+		globalThis.self = globalThis;
+	}
+	if (typeof globalThis.self.location === "undefined") {
+		globalThis.self.location = { href: "https://worker.local/" };
+	}
+}
+
+export async function instantiateGodotModule(wasmModule, createGodotWorkers) {
+	polyfillEmscriptenGlobals();
+	return createGodotWorkers({
+		instantiateWasm(imports, receiveInstance) {
+			WebAssembly.instantiate(wasmModule, imports).then((instance) => {
+				receiveInstance(instance, wasmModule);
+			});
+			return {};
+		},
+	});
+}
+
+/**
+ * Creates a reusable DurableObject subclass hosting a headless Godot 4 SceneTree,
+ * WorkersMultiplayerPeer, and native Cloudflare bindings (CFStorage / CFEnv).
+ */
+export function createGodotDurableObjectClass(config) {
+	const {
+		wasmModule,
+		createGodotWorkers,
+		scripts = {},
+		mainScript = "res://server.gd",
+		mainNodeName = "Main",
+		roomPrefix = "/room/",
+		defaultRoom = "default",
+		tickMs = 0,
+		hibernation = false,
+		onPeerIdentityMethod = "on_peer_authenticated",
+		onAlarmMethod = "on_alarm",
+		initMethod = null,
+		onInitRoom = null,
+		onRoomFetch = null,
+		onTick = null,
+		onPeerConnect = null,
+		onBeforePeerDisconnect = null,
+		onPeerDisconnect = null,
+		onPacket = null,
+		shouldKeepTicking = null,
+	} = config;
+
+	const wsPrefix = config.prefix !== undefined ? config.prefix : roomPrefix;
+	const defaultName = config.defaultName !== undefined ? config.defaultName : defaultRoom;
+
+	return class GodotDurableObject extends DurableObject {
+		constructor(ctx, env) {
+			super(ctx, env);
+			this.mod = null;
+			this.evBuf = 0;
+			this.readyPromise = null;
+			this.roomName = defaultName;
+			this.initMs = 0;
+			this.nextPeerId = 2;
+			this.peers = new Map();
+			this.tickTimer = null;
+			this.tickMs = tickMs;
+			this.lastStepMs = 0;
+			this.state = {};
+		}
+
+		mountFile(resPath, source) {
+			const mod = this.mod;
+			const bytes = typeof source === "string" ? new TextEncoder().encode(source) : source;
+			const ptr = mod._malloc(bytes.length);
+			if (!ptr && bytes.length > 0) {
+				throw new Error(`Failed to allocate buffer for ${resPath}`);
+			}
+			try {
+				mod.HEAPU8.set(bytes, ptr);
+				const rc = mod.ccall(
+					"godot_workers_mount_file",
+					"number",
+					["string", "number", "number"],
+					[resPath, ptr, bytes.length]
+				);
+				if (rc !== 0) {
+					throw new Error(`godot_workers_mount_file(${resPath}) failed with code ${rc}`);
+				}
+			} finally {
+				mod._free(ptr);
+			}
+		}
+
+		callNode(nodePath, method, argJson = "") {
+			const ptr = this.mod.ccall(
+				"godot_workers_call_node",
+				"number",
+				["string", "string", "string"],
+				[nodePath, method, argJson]
+			);
+			const str = this.mod.UTF8ToString(ptr);
+			this.mod._godot_workers_free_str(ptr);
+			this.drainHostCalls();
+			return str;
+		}
+
+		drainHostCalls() {
+			const mod = this.mod;
+			if (!mod || typeof mod._godot_workers_pop_host_call !== "function") {
+				return;
+			}
+			while (true) {
+				const ptr = mod._godot_workers_pop_host_call();
+				if (!ptr) {
+					break;
+				}
+				const jsonStr = mod.UTF8ToString(ptr);
+				mod._godot_workers_free_str(ptr);
+
+				let req;
+				try {
+					req = JSON.parse(jsonStr);
+				} catch (_) {
+					continue;
+				}
+
+				const callId = Number(req.id);
+				const op = String(req.op || "");
+				const args = req.args || {};
+
+				const work = executeAsyncHostCall(this.ctx, this.env, op, args).then(
+					(value) => {
+						const payload = JSON.stringify(value === undefined ? null : value);
+						mod.ccall("godot_workers_resolve_host_call", "number", ["number", "number", "string"], [callId, 1, payload]);
+						this.stepAndDrain();
+					},
+					(err) => {
+						const errMsg = String(err?.message || err);
+						mod.ccall("godot_workers_resolve_host_call", "number", ["number", "number", "string"], [callId, 0, errMsg]);
+						this.stepAndDrain();
+					}
+				);
+
+				if (this.ctx && typeof this.ctx.waitUntil === "function") {
+					this.ctx.waitUntil(work);
+				}
+			}
+		}
+
+		ensureReady(roomName) {
+			this.roomName = sanitizeRoomName(roomName, defaultName);
+			if (!this.readyPromise) {
+				this.readyPromise = this.ctx.blockConcurrencyWhile(async () => {
+					const t0 = performance.now();
+					const mod = await instantiateGodotModule(wasmModule, createGodotWorkers);
+					mod.onSyncHostCall = (reqJson) => handleSyncHostCall(this.ctx, this.env, reqJson);
+
+					const initRc = mod._godot_workers_init();
+					if (initRc !== 0) {
+						throw new Error(`godot_workers_init failed with code ${initRc}`);
+					}
+
+					this.mod = mod;
+
+					for (const [resPath, source] of Object.entries(scripts)) {
+						this.mountFile(resPath, source);
+					}
+
+					const mpRc = mod._godot_workers_mp_start_server();
+					if (mpRc !== 0) {
+						throw new Error(`godot_workers_mp_start_server failed with code ${mpRc}`);
+					}
+
+					const loadRc = mod.ccall(
+						"godot_workers_load_node_script",
+						"number",
+						["string", "string"],
+						[mainScript, mainNodeName]
+					);
+					if (loadRc !== 0) {
+						throw new Error(`godot_workers_load_node_script(${mainScript}) failed with code ${loadRc}`);
+					}
+
+					this.evBuf = mod._malloc(16);
+					this.lastStepMs = performance.now();
+
+					if (initMethod) {
+						this.callNode(mainNodeName, initMethod, this.roomName);
+					}
+					if (onInitRoom) {
+						await onInitRoom(this);
+					}
+
+					const stepRc = mod._godot_workers_step(0.0);
+					if (stepRc < 0) {
+						throw new Error(`initial godot_workers_step failed with code ${stepRc}`);
+					}
+					this.drainOutbox();
+					this.drainHostCalls();
+
+					this.initMs = Number((performance.now() - t0).toFixed(1));
+					console.log(`[GodotDO:${this.roomName}] initialized in ${this.initMs}ms`);
+
+					// If woken from Cloudflare WebSocket Hibernation, nudge any pre-hibernation sockets
+					// to reconnect cleanly so SceneMultiplayer's node-path cache stays in sync.
+					if (hibernation && typeof this.ctx.getWebSockets === "function") {
+						for (const ws of this.ctx.getWebSockets()) {
+							const meta = typeof ws.deserializeAttachment === "function" ? ws.deserializeAttachment() : null;
+							const pid = Number(meta?.peerId || 0);
+							if (!pid || !this.peers.has(pid)) {
+								try {
+									ws.close(1012, "Hibernation resume");
+								} catch (_) {
+									// Socket may already be closed
+								}
+							}
+						}
+					}
+				});
+			}
+			return this.readyPromise;
+		}
+
+		drainOutbox() {
+			const mod = this.mod;
+			const evBuf = this.evBuf;
+			const kOff = evBuf >> 2;
+			const pOff = (evBuf + 4) >> 2;
+			const ptrOff = (evBuf + 8) >> 2;
+			const lenOff = (evBuf + 12) >> 2;
+
+			while (mod._godot_workers_pop_event(evBuf, evBuf + 4, evBuf + 8, evBuf + 12) === 1) {
+				const heap32 = mod.HEAP32;
+				const heapu8 = mod.HEAPU8;
+				const kind = heap32[kOff];
+				const peerId = heap32[pOff];
+				const ptr = heap32[ptrOff] >>> 0;
+				const len = heap32[lenOff];
+
+				const ws = this.peers.get(peerId);
+				if (!ws) {
+					continue;
+				}
+
+				if (kind === 0) {
+					const copy = heapu8.slice(ptr, ptr + len);
+					try {
+						ws.send(copy);
+					} catch (err) {
+						console.error(`[GodotDO] ws.send failed for peer ${peerId}:`, err);
+					}
+				} else if (kind === 1) {
+					this.peers.delete(peerId);
+					try {
+						ws.close(1000, "Disconnected by server");
+					} catch (_) {
+						// Socket may already be closed
+					}
+				}
+			}
+		}
+
+		stepAndDrain() {
+			const now = performance.now();
+			const dt = Math.min(Math.max((now - this.lastStepMs) / 1000, 0), 0.1);
+			this.lastStepMs = now;
+			const rc = this.mod._godot_workers_step(dt);
+			if (rc < 0) {
+				throw new Error(`godot_workers_step failed with code ${rc}`);
+			}
+			this.drainOutbox();
+			this.drainHostCalls();
+		}
+
+		ensureTicker() {
+			if (this.tickMs <= 0) {
+				return;
+			}
+			const active = this.peers.size > 0 || (shouldKeepTicking ? shouldKeepTicking(this) : false);
+			if (!this.tickTimer && active) {
+				this.lastStepMs = performance.now();
+				this.tickTimer = setInterval(() => {
+					this.stepAndDrain();
+					if (onTick) {
+						onTick(this);
+					}
+				}, this.tickMs);
+			}
+		}
+
+		maybeStopTicker() {
+			const active = this.peers.size > 0 || (shouldKeepTicking ? shouldKeepTicking(this) : false);
+			if (!active && this.tickTimer) {
+				clearInterval(this.tickTimer);
+				this.tickTimer = null;
+			}
+		}
+
+		async alarm() {
+			await this.ensureReady(this.roomName);
+			if (onAlarmMethod) {
+				this.callNode(mainNodeName, onAlarmMethod, "");
+			}
+			this.stepAndDrain();
+		}
+
+		async _handleIncomingBytes(peerId, data) {
+			let bytes;
+			if (data instanceof ArrayBuffer) {
+				bytes = new Uint8Array(data);
+			} else if (ArrayBuffer.isView(data)) {
+				bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+			} else {
+				return;
+			}
+
+			const mod = this.mod;
+			const ptr = mod._malloc(bytes.length);
+			if (!ptr && bytes.length > 0) {
+				throw new Error("Failed to allocate buffer for incoming packet");
+			}
+			try {
+				mod.HEAPU8.set(bytes, ptr);
+				const rc = mod._godot_workers_peer_packet(peerId, ptr, bytes.length);
+				if (rc !== 0) {
+					throw new Error(`godot_workers_peer_packet failed with code ${rc}`);
+				}
+			} finally {
+				mod._free(ptr);
+			}
+			this.stepAndDrain();
+			if (onPacket) {
+				await onPacket(this, peerId);
+			}
+		}
+
+		_handlePeerDisconnect(peerId) {
+			if (!this.peers.delete(peerId)) {
+				return;
+			}
+			if (onBeforePeerDisconnect) {
+				onBeforePeerDisconnect(this, peerId);
+			}
+			if (this.mod) {
+				this.mod._godot_workers_peer_disconnect(peerId);
+				this.stepAndDrain();
+			}
+			if (onPeerDisconnect) {
+				onPeerDisconnect(this, peerId);
+			}
+			this.maybeStopTicker();
+		}
+
+		async webSocketMessage(ws, message) {
+			const meta = typeof ws.deserializeAttachment === "function" ? ws.deserializeAttachment() : null;
+			const peerId = Number(meta?.peerId || 0);
+			if (!this.mod || !peerId || !this.peers.has(peerId)) {
+				// Woke from hibernation: ask client to reconnect cleanly for a fresh SceneMultiplayer session
+				try {
+					ws.close(1012, "Hibernation resume");
+				} catch (_) {
+					// Already closed
+				}
+				return;
+			}
+			await this._handleIncomingBytes(peerId, message);
+		}
+
+		async webSocketClose(ws) {
+			const meta = typeof ws.deserializeAttachment === "function" ? ws.deserializeAttachment() : null;
+			const peerId = Number(meta?.peerId || 0);
+			if (peerId) {
+				this._handlePeerDisconnect(peerId);
+			}
+		}
+
+		async webSocketError(ws) {
+			const meta = typeof ws.deserializeAttachment === "function" ? ws.deserializeAttachment() : null;
+			const peerId = Number(meta?.peerId || 0);
+			if (peerId) {
+				this._handlePeerDisconnect(peerId);
+			}
+		}
+
+		async fetch(request) {
+			const url = new URL(request.url);
+
+			if (wsPrefix && url.pathname.startsWith(wsPrefix)) {
+				const upgrade = request.headers.get("Upgrade");
+				if (upgrade && upgrade.toLowerCase() === "websocket") {
+					await this.ensureReady(extractRoomName(url.pathname, wsPrefix, defaultName));
+
+					const pair = new WebSocketPair();
+					const [client, server] = Object.values(pair);
+
+					const peerId = this.nextPeerId++;
+					const identityHeader = request.headers.get("X-Godot-Identity");
+					let identity = null;
+					if (identityHeader) {
+						try {
+							identity = JSON.parse(identityHeader);
+						} catch (_) {
+							identity = null;
+						}
+					}
+
+					const useHibernation = hibernation && typeof this.ctx.acceptWebSocket === "function";
+					if (useHibernation) {
+						this.ctx.acceptWebSocket(server);
+						if (typeof server.serializeAttachment === "function") {
+							server.serializeAttachment({ peerId, identity, roomName: this.roomName });
+						}
+						this.peers.set(peerId, server);
+					} else {
+						server.accept();
+						this.peers.set(peerId, server);
+
+						server.addEventListener("message", (event) => {
+							this._handleIncomingBytes(peerId, event.data);
+						});
+						const onDisconnect = () => this._handlePeerDisconnect(peerId);
+						server.addEventListener("close", onDisconnect);
+						server.addEventListener("error", onDisconnect);
+					}
+
+					this.ensureTicker();
+					this.mod._godot_workers_peer_connect(peerId);
+					if (identity !== null && onPeerIdentityMethod) {
+						this.callNode(mainNodeName, onPeerIdentityMethod, JSON.stringify({ peer_id: peerId, identity }));
+					}
+					this.stepAndDrain();
+					if (onPeerConnect) {
+						onPeerConnect(this, peerId, identity);
+					}
+
+					return new Response(null, { status: 101, webSocket: client });
+				}
+			}
+
+			if (onRoomFetch) {
+				const customRes = await onRoomFetch(this, request, url);
+				if (customRes) {
+					return customRes;
+				}
+			}
+
+			// Optional GDScript HTTP handler on the Durable Object (func on_http_fetch(req_json) -> json)
+			if (config.httpMethod) {
+				const nameHint = wsPrefix && url.pathname.startsWith(wsPrefix)
+					? extractRoomName(url.pathname, wsPrefix, defaultName)
+					: defaultName;
+				await this.ensureReady(nameHint);
+				const body = request.method !== "GET" && request.method !== "HEAD" ? await request.text() : "";
+				const headers = Object.fromEntries(request.headers.entries());
+				const resStr = this.callNode(
+					mainNodeName,
+					config.httpMethod,
+					JSON.stringify({ method: request.method, url: request.url, path: url.pathname, headers, body })
+				);
+				this.stepAndDrain();
+				try {
+					const parsed = JSON.parse(resStr);
+					if (parsed && typeof parsed === "object" && ("body" in parsed || "status" in parsed)) {
+						return new Response(typeof parsed.body === "string" ? parsed.body : JSON.stringify(parsed.body ?? ""), {
+							status: parsed.status ?? 200,
+							headers: parsed.headers ?? { "content-type": "application/json; charset=utf-8" },
+						});
+					}
+				} catch (_) {
+					// Return raw string
+				}
+				return new Response(resStr, { headers: { "content-type": "application/json; charset=utf-8" } });
+			}
+
+			return new Response("Not Found", { status: 404 });
+		}
+	};
+}
+
+export const createGodotRoomClass = createGodotDurableObjectClass;

@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0" />
+  <title>Edge Arena — Play on Cloudflare Workers</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #090d16;
+      --panel: rgba(17, 24, 39, 0.92);
+      --border: #25334d;
+      --text: #e5ecf6;
+      --muted: #8ea3c4;
+      --accent: #38bdf8;
+      --danger: #f87171;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      min-height: 100dvh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      overflow: hidden;
+      touch-action: none;
+    }
+
+    #canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    #canvas:focus {
+      outline: none;
+    }
+
+    .spectator-link {
+      position: fixed;
+      top: 0.75rem;
+      right: 0.75rem;
+      z-index: 20;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.38rem 0.72rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.85);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 0.82rem;
+      font-weight: 600;
+      backdrop-filter: blur(6px);
+      transition: border-color 120ms ease, background 120ms ease;
+    }
+
+    .spectator-link:hover {
+      background: rgba(30, 41, 59, 0.95);
+      border-color: var(--accent);
+    }
+
+    #status {
+      position: fixed;
+      inset: 0;
+      z-index: 10;
+      background: radial-gradient(circle at top left, #12203b 0%, var(--bg) 60%);
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      padding: 1.5rem;
+      gap: 0.9rem;
+    }
+
+    .loader-card {
+      width: min(460px, 100%);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1.4rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.8rem;
+      text-align: center;
+    }
+
+    .loader-card h1 {
+      margin: 0;
+      font-size: clamp(1.15rem, 1rem + 0.8vw, 1.5rem);
+      letter-spacing: -0.02em;
+    }
+
+    .loader-sub {
+      margin: 0;
+      color: var(--muted);
+      font-size: clamp(0.84rem, 0.8rem + 0.25vw, 0.95rem);
+    }
+
+    #status-progress {
+      display: block;
+      width: 100%;
+      height: 12px;
+      accent-color: var(--accent);
+    }
+
+    #status-detail {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      color: #bae6fd;
+      min-height: 1.2em;
+    }
+
+    #status-notice {
+      display: none;
+      background: rgba(127, 29, 29, 0.45);
+      border: 1px solid var(--danger);
+      border-radius: 8px;
+      color: #fecaca;
+      font-size: 0.86rem;
+      line-height: 1.4;
+      padding: 0.75rem;
+      text-align: left;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <a id="spectatorLink" class="spectator-link" href="/">&#8592; Spectator</a>
+
+  <canvas id="canvas">
+    Your browser does not support the canvas tag.
+  </canvas>
+
+  <noscript>
+    <p style="padding: 1.5rem; color: #fecaca;">JavaScript is required to run Edge Arena in the browser.</p>
+  </noscript>
+
+  <div id="status">
+    <div class="loader-card">
+      <h1>Edge Arena — Godot 4 Web Client</h1>
+      <p class="loader-sub">Streaming chunked WebAssembly client &amp; connecting to Durable Object @rpc room…</p>
+      <progress id="status-progress"></progress>
+      <div id="status-detail">Preparing client parts…</div>
+      <div id="status-notice"></div>
+    </div>
+  </div>
+
+  <script src="index.js"></script>
+  <script>
+    (() => {
+      const GODOT_CONFIG = $GODOT_CONFIG;
+      const WASM_TARGET_FILE = $WASM_TARGET_FILE;
+      const WASM_PARTS = $WASM_PARTS_JSON;
+      const WASM_TOTAL_SIZE = $WASM_TOTAL_SIZE;
+
+      const params = new URLSearchParams(location.search);
+      const room = (params.get("room") || "arena-1").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "arena-1";
+      const spectatorLink = document.getElementById("spectatorLink");
+      spectatorLink.href = `/?room=${encodeURIComponent(room)}`;
+
+      const statusOverlay = document.getElementById("status");
+      const statusProgress = document.getElementById("status-progress");
+      const statusDetail = document.getElementById("status-detail");
+      const statusNotice = document.getElementById("status-notice");
+
+      let initializing = true;
+
+      function displayFailureNotice(err) {
+        console.error(err);
+        const msg = err instanceof Error ? err.message : (typeof err === "string" ? err : "Unknown startup error.");
+        statusNotice.textContent = msg;
+        statusNotice.style.display = "block";
+        statusProgress.style.display = "none";
+        statusDetail.textContent = "Failed to start Web client";
+        initializing = false;
+      }
+
+      function installChunkedWasmFetch() {
+        const origFetch = window.fetch.bind(window);
+        const targetHref = new URL(WASM_TARGET_FILE, location.href).href;
+
+        async function fetchChunkedWasm() {
+          const partUrls = WASM_PARTS.map((part) => new URL(part, location.href).href);
+          const responses = await Promise.all(partUrls.map((url) => origFetch(url)));
+
+          for (let i = 0; i < responses.length; i++) {
+            if (!responses[i].ok) {
+              throw new Error(`Failed loading WASM chunk '${WASM_PARTS[i]}' (HTTP ${responses[i].status})`);
+            }
+          }
+
+          const stream = new ReadableStream({
+            async start(controller) {
+              try {
+                for (const resp of responses) {
+                  if (!resp.body) {
+                    const buf = await resp.arrayBuffer();
+                    controller.enqueue(new Uint8Array(buf));
+                    continue;
+                  }
+                  const reader = resp.body.getReader();
+                  while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) {
+                      break;
+                    }
+                    if (value && value.byteLength > 0) {
+                      controller.enqueue(value);
+                    }
+                  }
+                }
+                controller.close();
+              } catch (err) {
+                controller.error(err);
+              }
+            },
+          });
+
+          return new Response(stream, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/wasm",
+              "Content-Length": String(WASM_TOTAL_SIZE),
+            },
+          });
+        }
+
+        window.fetch = function (input, init) {
+          const reqUrl = new URL(
+            typeof input === "string" ? input : (input instanceof Request ? input.url : String(input)),
+            location.href
+          ).href;
+          if (reqUrl === targetHref) {
+            return fetchChunkedWasm();
+          }
+          return origFetch(input, init);
+        };
+      }
+
+      installChunkedWasmFetch();
+
+      const missing = Engine.getMissingFeatures({ threads: false });
+      if (missing.length !== 0) {
+        displayFailureNotice(
+          "The following features required to run Godot projects on the Web are missing:\n" + missing.join("\n")
+        );
+        return;
+      }
+
+      const engine = new Engine(GODOT_CONFIG);
+      engine.startGame({
+        onProgress(current, total) {
+          if (!initializing) return;
+          if (current > 0 && total > 0) {
+            statusProgress.value = current;
+            statusProgress.max = total;
+            const curMb = (current / (1024 * 1024)).toFixed(1);
+            const totMb = (total / (1024 * 1024)).toFixed(1);
+            statusDetail.textContent = `Loading ${WASM_PARTS.length} WASM chunks + pack: ${curMb} / ${totMb} MiB`;
+          } else {
+            statusProgress.removeAttribute("value");
+            statusProgress.removeAttribute("max");
+          }
+        },
+      }).then(() => {
+        statusOverlay.remove();
+        initializing = false;
+      }, displayFailureNotice);
+    })();
+  </script>
+</body>
+</html>

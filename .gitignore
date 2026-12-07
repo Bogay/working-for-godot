@@ -1,0 +1,24 @@
+# Local build & tool caches
+.tmp/
+.emcache/
+.emtmp/
+.em_cache/
+.wrangler/
+.dev.vars
+node_modules/
+build/
+
+# Godot engine checkout & editor caches
+godot/
+.godot/
+*.import
+
+# Prebuilt binary artifacts
+*.wasm
+*.wasm.part*
+*.pck
+*.a
+*.o
+__pycache__/
+*.pyc
+.DS_Store

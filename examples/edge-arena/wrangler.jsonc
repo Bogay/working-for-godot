@@ -1,0 +1,32 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "godot-workers-demo",
+  "main": "src/index.js",
+  "compatibility_date": "2026-01-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/room/*", "/spectate/*", "/api/*", "/play"]
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "GODOT_ROOM",
+        "class_name": "GodotRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["GodotRoom"]
+    }
+  ],
+  "rules": [
+    {
+      "type": "Text",
+      "globs": ["**/*.gd", "**/*.html"],
+      "fallthrough": true
+    }
+  ]
+}

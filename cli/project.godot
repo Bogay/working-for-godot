@@ -1,0 +1,12 @@
+; Engine configuration file.
+; Run directly via:
+;   godot --headless --path cli -s addons/workers_cli/cli.gd -- help
+; Or export with a headless template as a standalone `wfg` binary.
+
+config_version=5
+
+[application]
+
+config/name="Godot Workers CLI"
+run/main_scene="res://main.tscn"
+config/features=PackedStringArray("4.7")

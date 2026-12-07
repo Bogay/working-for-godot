@@ -1,0 +1,17 @@
+{
+  "wasm": "./src/godot_workers.wasm",
+  "wasmJs": "./src/godot_workers.js",
+  "out": "./build/index.js",
+  "durableObjects": {
+    "PongRoom": {
+      "binding": "PONG_ROOM",
+      "prefix": "/room/",
+      "defaultName": "pong-1",
+      "tickMs": 25,
+      "mainScript": "res://pong_server.gd",
+      "scripts": {
+        "res://pong_server.gd": "./src/pong_server.gd"
+      }
+    }
+  }
+}
