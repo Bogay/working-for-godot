@@ -72,7 +72,7 @@ function handleControlAction(room, action, extraArg = "") {
 	return result;
 }
 
-const { GodotRoom, worker } = defineGodotWorker({
+const { GodotRoom, worker, ready } = defineGodotWorker({
 	wasmModule,
 	createGodotWorkers,
 	scripts: {
@@ -197,6 +197,7 @@ const { GodotRoom, worker } = defineGodotWorker({
 		return null;
 	},
 });
+await ready;
 
 export { GodotRoom };
 export default worker;

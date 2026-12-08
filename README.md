@@ -9,11 +9,11 @@ Run **GDScript** and Godot **`@rpc`** on **Cloudflare Workers & Durable Objects*
 - **Zero Godot Core Patches**: Everything lives inside `platform/workers/` (~1,400 lines of C++).
 - **Inverted Main Loop**: Event-driven C ABI driven by Cloudflare Workers / Durable Objects (`step()`, `peer_packet()`, `pop_event()`).
 - **Native `@rpc` over Durable Objects**: Drop-in `WorkersMultiplayerPeer` works with stock Godot `WebSocketMultiplayerPeer` clients unmodified.
-- **Two Bridges to Cloudflare**:
-  - Synchronous `EM_JS` bridge for Durable Object SQLite (`CFStorage.sql(...)`).
-  - Asynchronous queue + `CFPromise` signal bridge for `fetch()`, KV, D1, and DO-to-DO calls (`await CFEnv.fetch(...).completed`).
-- **Full-Stack GDScript & Zero-JS Codegen**: Declarative `godot.worker.json` + pure GDScript CLI (`wfg build`).
-- **Static GDExtension Linker Kit**: Statically link Rust (`gdext`) or C++ (`godot-cpp`) extensions into `godot_workers.wasm` via `wfg link` without rebuilding Godot from scratch.
+- **Shared Pre-Warmed Multi-Actor Runtime**: Boots one Godot WASM instance and precompiles `.gd` scripts in Cloudflare Workers' 1,000 ms global startup budget (`await ready`), so each Durable Object actor wakes in `< 1–5 ms` CPU (fitting within **Workers Free**'s 10 ms per-invocation CPU limit) while sharing one WASM heap.
+- **Two Bridges to Cloudflare + Extensible `hostCalls`**:
+  - Synchronous `EM_JS` bridge for Durable Object SQLite (`CFStorage.sql(...)`), env vars, and custom `syncHostCalls` (`CFEnv.call_sync(...)`).
+  - Asynchronous queue + `CFPromise` signal bridge for `fetch()`, KV, D1, R2, DO-to-DO calls, and custom `hostCalls` (`await CFEnv.call_async(...).completed`).
+- **Full-Stack GDScript CLI (`wfg`)**: Zero-JS codegen (`wfg build`), shared-isolate safety linter (`wfg lint`), typed `wrangler.jsonc` binding generator (`wfg types`), and static GDExtension linking (`wfg link`).
 
 ## Repository Layout
 
@@ -21,7 +21,7 @@ Run **GDScript** and Godot **`@rpc`** on **Cloudflare Workers & Durable Objects*
 | :--- | :--- |
 | [`platform/workers/`](./platform/workers/) | Custom headless Godot 4.7 WASM platform (`WorkersMultiplayerPeer`, `CFRequest`/`CFResponse`, `CFPromise`, `CFStorage`, `CFEnv`, static GDExtension Linker Kit). |
 | [`runtime/`](./runtime/) | Reusable Cloudflare Workers JS runtime (`defineGodotWorker`, multi-DO orchestration, hibernation, auth presets, host bridges, and Worker/DO lifecycle hooks). |
-| [`cli/`](./cli/) | Pure GDScript CLI (`wfg build`, `wfg link`) for zero-JS Worker codegen and static GDExtension linking. |
+| [`cli/`](./cli/) | Pure GDScript CLI (`wfg build`, `wfg lint`, `wfg types`, `wfg link`) for zero-JS Worker codegen, shared-isolate linting, typed bindings, and static GDExtension linking. |
 | [`examples/edge-arena/`](./examples/edge-arena/) | **Edge Arena** — 20 Hz server-authoritative multiplayer `@rpc` arena + live spectator UI + bots + chunked Web client loader. |
 | [`examples/multiplayer-pong/`](./examples/multiplayer-pong/) | **Multiplayer Pong** — Zero-JS Dedicated Server port of Godot's official `networking/multiplayer_pong` demo (`wfg build` + `godot.worker.json`). |
 | [`examples/chat/`](./examples/chat/) | **Workers Chat** — Event-driven (`tickMs: 0`) chat rooms with edge HS256 JWT auth, shared `DataClass` models, and DO storage persistence. |
@@ -37,7 +37,7 @@ GODOT_SRC=/path/to/godot just build-engine
 
 This produces `godot_workers.js`, `godot_workers.wasm` (~14 MB, well under Cloudflare Workers' 64 MiB uncompressed limit), and the prebuilt `linker-kit/` for `wfg link`.
 
-> **Note:** Cold-starting the headless Godot WASM inside a Durable Object takes tens of milliseconds (~50 ms for lightweight rooms), which exceeds Workers Free's 10 ms CPU limit. Deploying live requires the **Workers Paid** plan.
+> **Note on Workers Free vs. Paid:** With the default shared pre-warmed multi-actor mode (`await ready;`), engine initialization and GDScript compilation run inside Cloudflare's 1,000 ms global startup budget, keeping per-actor cold starts under Workers Free's 10 ms per-invocation CPU limit. Dedicated per-actor WASM isolation (`isolation: "per-actor"`) requires the **Workers Paid** plan.
 
 ## Quickstart
 
@@ -53,6 +53,8 @@ Use the CLI (`wfg`):
 ```bash
 just wfg help
 just wfg build --config godot.worker.json
+just wfg lint --config godot.worker.json
+just wfg types --wrangler wrangler.jsonc
 just wfg link --kit /path/to/linker-kit --ext gdext_rust_init=libmy_ext.a
 ```
 
