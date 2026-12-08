@@ -99,3 +99,42 @@ test("executeAsyncHostCall supports storage, KV, D1, and DO fetch", async () => 
 	assert.equal(doRes.status, 200);
 	assert.equal(JSON.parse(doRes.body).id, "id:room-a");
 });
+
+test("host bridge supports R2 bindings and custom async/sync hostCalls", async () => {
+	const r2Store = new Map();
+	const mockEnv = {
+		MEDIA: {
+			async put(k, v) {
+				r2Store.set(k, v);
+			},
+			async get(k) {
+				if (!r2Store.has(k)) return null;
+				return { text: async () => r2Store.get(k) };
+			},
+			async delete(k) {
+				r2Store.delete(k);
+			},
+		},
+		SIGNING_KEY: "secret-key",
+	};
+
+	assert.equal(await executeAsyncHostCall(null, mockEnv, "r2.put", { binding: "MEDIA", key: "a.txt", value: "hello" }), true);
+	assert.equal(await executeAsyncHostCall(null, mockEnv, "r2.get", { binding: "MEDIA", key: "a.txt" }), "hello");
+	assert.equal(await executeAsyncHostCall(null, mockEnv, "r2.delete", { binding: "MEDIA", key: "a.txt" }), true);
+	assert.equal(await executeAsyncHostCall(null, mockEnv, "r2.get", { binding: "MEDIA", key: "a.txt" }), null);
+
+	const customAsync = {
+		"crypto.sign": async ({ payload }, { env }) => `${env.SIGNING_KEY}:${payload}`,
+	};
+	const sig = await executeAsyncHostCall(null, mockEnv, "crypto.sign", { payload: "abc" }, customAsync);
+	assert.equal(sig, "secret-key:abc");
+
+	const customSync = {
+		"math.double": ({ n }) => Number(n) * 2,
+	};
+	const syncRes = JSON.parse(
+		handleSyncHostCall(null, mockEnv, JSON.stringify({ op: "math.double", args: { n: 21 } }), customSync)
+	);
+	assert.equal(syncRes.ok, true);
+	assert.equal(syncRes.value, 42);
+});

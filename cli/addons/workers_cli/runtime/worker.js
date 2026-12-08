@@ -2,9 +2,10 @@ import { authPresets } from "./auth.js";
 import { handleSyncHostCall } from "./host_bridge.js";
 import {
 	createGodotDurableObjectClass,
-	extractRoomName,
+	createSharedGodotRuntime,
+	extractActorName,
 	instantiateGodotModule,
-	sanitizeRoomName,
+	sanitizeActorName,
 } from "./durable_object.js";
 
 /**
@@ -21,6 +22,10 @@ export function defineGodotWorker(config) {
 		wasmModule,
 		createGodotWorkers,
 		httpScript = null,
+		isolation = "shared",
+		prewarm = true,
+		hostCalls = null,
+		syncHostCalls = null,
 		roomBinding = "GODOT_ROOM",
 		roomPrefix = "/room/",
 		defaultRoom = "default",
@@ -30,6 +35,39 @@ export function defineGodotWorker(config) {
 		durableObjects: durableObjectSpecs = null,
 	} = config;
 
+	const allScripts = {};
+	const precompileScripts = [];
+	if (durableObjectSpecs && Object.keys(durableObjectSpecs).length > 0) {
+		for (const spec of Object.values(durableObjectSpecs)) {
+			if (spec?.scripts) {
+				Object.assign(allScripts, spec.scripts);
+			}
+			if (spec?.mainScript) {
+				precompileScripts.push(spec.mainScript);
+			}
+		}
+	} else {
+		if (config.scripts) {
+			Object.assign(allScripts, config.scripts);
+		}
+		if (config.mainScript) {
+			precompileScripts.push(config.mainScript);
+		}
+	}
+
+	const sharedRuntime =
+		isolation !== "per-actor" && wasmModule && createGodotWorkers
+			? createSharedGodotRuntime({
+				wasmModule,
+				createGodotWorkers,
+				scripts: allScripts,
+				precompileScripts,
+				httpScript,
+			})
+			: null;
+
+	const ready = sharedRuntime && prewarm ? sharedRuntime.prewarm() : Promise.resolve(null);
+
 	const durableObjects = {};
 	const routes = [];
 
@@ -38,8 +76,18 @@ export function defineGodotWorker(config) {
 			const merged = {
 				wasmModule,
 				createGodotWorkers,
+				sharedRuntime,
+				isolation,
+				hostCalls: spec.hostCalls ? { ...(hostCalls || {}), ...spec.hostCalls } : hostCalls,
+				syncHostCalls: spec.syncHostCalls ? { ...(syncHostCalls || {}), ...spec.syncHostCalls } : syncHostCalls,
 				...spec,
 			};
+			if (spec.hostCalls && hostCalls) {
+				merged.hostCalls = { ...hostCalls, ...spec.hostCalls };
+			}
+			if (spec.syncHostCalls && syncHostCalls) {
+				merged.syncHostCalls = { ...syncHostCalls, ...spec.syncHostCalls };
+			}
 			durableObjects[className] = createGodotDurableObjectClass(merged);
 			const prefix = spec.prefix ?? null;
 			const binding = spec.binding || className.toUpperCase();
@@ -50,7 +98,11 @@ export function defineGodotWorker(config) {
 			}
 		}
 	} else {
-		const GodotRoom = createGodotDurableObjectClass(config);
+		const GodotRoom = createGodotDurableObjectClass({
+			sharedRuntime,
+			isolation,
+			...config,
+		});
 		durableObjects.GodotRoom = GodotRoom;
 		if (roomPrefix) {
 			routes.push({
@@ -70,6 +122,11 @@ export function defineGodotWorker(config) {
 		if (!httpScript) {
 			return null;
 		}
+		if (sharedRuntime) {
+			const mod = await sharedRuntime.getModule();
+			mod.onSyncHostCall = (reqJson) => handleSyncHostCall(null, env, reqJson, syncHostCalls, null);
+			return mod;
+		}
 		if (!httpRuntimePromise) {
 			httpRuntimePromise = (async () => {
 				const mod = await instantiateGodotModule(wasmModule, createGodotWorkers);
@@ -85,12 +142,12 @@ export function defineGodotWorker(config) {
 			})();
 		}
 		const mod = await httpRuntimePromise;
-		mod.onSyncHostCall = (reqJson) => handleSyncHostCall(null, env, reqJson);
+		mod.onSyncHostCall = (reqJson) => handleSyncHostCall(null, env, reqJson, syncHostCalls, null);
 		return mod;
 	}
 
 	function getDurableObjectStub(env, bindingName, name, fallback = "default") {
-		const clean = sanitizeRoomName(name, fallback);
+		const clean = sanitizeActorName(name, fallback);
 		const binding = env[bindingName];
 		const id = binding.idFromName(clean);
 		return binding.get(id);
@@ -101,8 +158,11 @@ export function defineGodotWorker(config) {
 	}
 
 	const helpers = {
-		sanitizeRoomName: (raw) => sanitizeRoomName(raw, defaultRoom),
-		extractRoomName: (pathname, prefix) => extractRoomName(pathname, prefix, defaultRoom),
+		sanitizeActorName: (raw) => sanitizeActorName(raw, defaultRoom),
+		extractActorName: (pathname, prefix) => extractActorName(pathname, prefix, defaultRoom),
+		sanitizeRoomName: (raw) => sanitizeActorName(raw, defaultRoom),
+		extractRoomName: (pathname, prefix) => extractActorName(pathname, prefix, defaultRoom),
+		getActorStub: getRoomStub,
 		getRoomStub,
 		getDurableObjectStub,
 		verifyAuth: (request, env) => auth.verify(request, env),
@@ -126,8 +186,8 @@ export function defineGodotWorker(config) {
 						return new Response(authRes.error || "Unauthorized", { status: authRes.status ?? 401 });
 					}
 
-					const instanceName = extractRoomName(url.pathname, route.prefix, route.defaultName);
-					const stub = getDurableObjectStub(env, route.binding, instanceName, route.defaultName);
+					const actorName = extractActorName(url.pathname, route.prefix, route.defaultName);
+					const stub = getDurableObjectStub(env, route.binding, actorName, route.defaultName);
 					if (authRes.identity !== null && authRes.identity !== undefined) {
 						const headers = new Headers(request.headers);
 						headers.set("X-Godot-Identity", JSON.stringify(authRes.identity));
@@ -170,5 +230,5 @@ export function defineGodotWorker(config) {
 		},
 	};
 
-	return { durableObjects, GodotRoom: primaryDoClass, worker };
+	return { durableObjects, GodotActor: primaryDoClass, GodotRoom: primaryDoClass, worker, ready };
 }

@@ -4,7 +4,7 @@
  * to GDScript's CFStorage / CFEnv / CFPromise classes.
  */
 
-export function handleSyncHostCall(ctx, env, reqJson) {
+export function handleSyncHostCall(ctx, env, reqJson, customSyncHandlers = null, actor = null) {
 	let req;
 	try {
 		req = JSON.parse(reqJson);
@@ -16,6 +16,11 @@ export function handleSyncHostCall(ctx, env, reqJson) {
 	const args = req?.args || {};
 
 	try {
+		if (customSyncHandlers && typeof customSyncHandlers[op] === "function") {
+			const val = customSyncHandlers[op](args, { ctx, env, actor });
+			return JSON.stringify({ ok: true, value: val === undefined ? null : val });
+		}
+
 		if (op === "env.var") {
 			const name = String(args.name || "");
 			const val = env && name in env ? env[name] : null;
@@ -39,7 +44,12 @@ export function handleSyncHostCall(ctx, env, reqJson) {
 	}
 }
 
-export async function executeAsyncHostCall(ctx, env, op, args = {}) {
+export async function executeAsyncHostCall(ctx, env, op, args = {}, customHandlers = null, actor = null) {
+	if (customHandlers && typeof customHandlers[op] === "function") {
+		const val = await customHandlers[op](args, { ctx, env, actor });
+		return val === undefined ? null : val;
+	}
+
 	switch (op) {
 		case "storage.get": {
 			if (!ctx?.storage) throw new Error("Durable Object storage not available");
@@ -114,6 +124,26 @@ export async function executeAsyncHostCall(ctx, env, op, args = {}) {
 			const resp = await stub.fetch(url, init);
 			const text = await resp.text();
 			return { status: resp.status, body: text };
+		}
+		case "r2.get": {
+			const bucket = env?.[args.binding];
+			if (!bucket) throw new Error(`Missing R2 binding: ${args.binding}`);
+			const obj = await bucket.get(String(args.key || ""));
+			if (!obj) return null;
+			return await obj.text();
+		}
+		case "r2.put": {
+			const bucket = env?.[args.binding];
+			if (!bucket) throw new Error(`Missing R2 binding: ${args.binding}`);
+			const opts = args.httpMetadata ? { httpMetadata: args.httpMetadata } : undefined;
+			await bucket.put(String(args.key || ""), String(args.value ?? ""), opts);
+			return true;
+		}
+		case "r2.delete": {
+			const bucket = env?.[args.binding];
+			if (!bucket) throw new Error(`Missing R2 binding: ${args.binding}`);
+			await bucket.delete(String(args.key || ""));
+			return true;
 		}
 		case "fetch": {
 			const url = String(args.url || "");

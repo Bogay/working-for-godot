@@ -1,14 +1,17 @@
 import { DurableObject } from "cloudflare:workers";
 import { executeAsyncHostCall, handleSyncHostCall } from "./host_bridge.js";
 
-export function sanitizeRoomName(raw, fallback = "default") {
+export function sanitizeActorName(raw, fallback = "default") {
 	return (raw || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || fallback;
 }
 
-export function extractRoomName(pathname, prefix, fallback = "default") {
+export function extractActorName(pathname, prefix, fallback = "default") {
 	const raw = pathname.slice(prefix.length).split("/")[0] || fallback;
-	return sanitizeRoomName(raw, fallback);
+	return sanitizeActorName(raw, fallback);
 }
+
+export const sanitizeRoomName = sanitizeActorName;
+export const extractRoomName = extractActorName;
 
 export function polyfillEmscriptenGlobals() {
 	if (typeof globalThis.self === "undefined") {
@@ -19,16 +22,121 @@ export function polyfillEmscriptenGlobals() {
 	}
 }
 
+export function mountFileIntoModule(mod, resPath, source) {
+	const bytes = typeof source === "string" ? new TextEncoder().encode(source) : source;
+	const ptr = mod._malloc(bytes.length);
+	if (!ptr && bytes.length > 0) {
+		throw new Error(`Failed to allocate buffer for ${resPath}`);
+	}
+	try {
+		mod.HEAPU8.set(bytes, ptr);
+		const rc = mod.ccall(
+			"godot_workers_mount_file",
+			"number",
+			["string", "number", "number"],
+			[resPath, ptr, bytes.length]
+		);
+		if (rc !== 0) {
+			throw new Error(`godot_workers_mount_file(${resPath}) failed with code ${rc}`);
+		}
+	} finally {
+		mod._free(ptr);
+	}
+}
+
 export async function instantiateGodotModule(wasmModule, createGodotWorkers) {
 	polyfillEmscriptenGlobals();
 	return createGodotWorkers({
 		instantiateWasm(imports, receiveInstance) {
+			if (wasmModule instanceof WebAssembly.Module) {
+				try {
+					const instance = new WebAssembly.Instance(wasmModule, imports);
+					receiveInstance(instance, wasmModule);
+					return {};
+				} catch (_) {
+					// Fall back to async instantiation if synchronous instantiation is disallowed
+				}
+			}
 			WebAssembly.instantiate(wasmModule, imports).then((instance) => {
 				receiveInstance(instance, wasmModule);
 			});
 			return {};
 		},
 	});
+}
+
+/**
+ * Coordinates a single shared pre-warmed Godot WASM instance per Workers isolate.
+ * Can be awaited in module global scope (Cloudflare's 1,000 ms startup budget) so
+ * every actor cold start runs in < 1 ms CPU inside the request/DO invocation.
+ */
+export function createSharedGodotRuntime(options) {
+	const {
+		wasmModule,
+		createGodotWorkers,
+		scripts = {},
+		precompileScripts = [],
+		httpScript = null,
+	} = options;
+
+	let modulePromise = null;
+	const mountedScripts = new Set();
+	let httpScriptLoaded = false;
+
+	function ensureScriptsMounted(mod, extraScripts) {
+		if (!extraScripts) {
+			return;
+		}
+		for (const [resPath, source] of Object.entries(extraScripts)) {
+			if (mountedScripts.has(resPath)) {
+				continue;
+			}
+			mountFileIntoModule(mod, resPath, source);
+			mountedScripts.add(resPath);
+		}
+	}
+
+	function initShared() {
+		if (!modulePromise) {
+			modulePromise = (async () => {
+				const mod = await instantiateGodotModule(wasmModule, createGodotWorkers);
+				const initRc = mod._godot_workers_init();
+				if (initRc !== 0) {
+					throw new Error(`godot_workers_init failed with code ${initRc}`);
+				}
+				ensureScriptsMounted(mod, scripts);
+				if (typeof mod._godot_workers_precompile_script === "function") {
+					const seen = new Set();
+					for (const resPath of precompileScripts) {
+						if (!resPath || seen.has(resPath)) {
+							continue;
+						}
+						seen.add(resPath);
+						const rc = mod.ccall("godot_workers_precompile_script", "number", ["string"], [resPath]);
+						if (rc !== 0) {
+							throw new Error(`godot_workers_precompile_script(${resPath}) failed with code ${rc}`);
+						}
+					}
+				}
+				if (httpScript) {
+					const loadRc = mod.ccall("godot_workers_load_gdscript", "number", ["string"], [httpScript]);
+					if (loadRc !== 0) {
+						throw new Error(`godot_workers_load_gdscript failed with code ${loadRc}`);
+					}
+					httpScriptLoaded = true;
+				}
+				return mod;
+			})();
+		}
+		return modulePromise;
+	}
+
+	return {
+		prewarm: initShared,
+		getModule: initShared,
+		ensureScriptsMounted,
+		isHttpScriptLoaded: () => httpScriptLoaded,
+	};
 }
 
 /**
@@ -39,6 +147,8 @@ export function createGodotDurableObjectClass(config) {
 	const {
 		wasmModule,
 		createGodotWorkers,
+		sharedRuntime = null,
+		isolation = "shared",
 		scripts = {},
 		mainScript = "res://server.gd",
 		mainNodeName = "Main",
@@ -49,7 +159,11 @@ export function createGodotDurableObjectClass(config) {
 		onPeerIdentityMethod = "on_peer_authenticated",
 		onAlarmMethod = "on_alarm",
 		initMethod = null,
+		hostCalls = null,
+		syncHostCalls = null,
+		onInit = null,
 		onInitRoom = null,
+		onFetch = null,
 		onRoomFetch = null,
 		onTick = null,
 		onPeerConnect = null,
@@ -59,6 +173,8 @@ export function createGodotDurableObjectClass(config) {
 		shouldKeepTicking = null,
 	} = config;
 
+	const initHook = onInit || onInitRoom;
+	const fetchHook = onFetch || onRoomFetch;
 	const wsPrefix = config.prefix !== undefined ? config.prefix : roomPrefix;
 	const defaultName = config.defaultName !== undefined ? config.defaultName : defaultRoom;
 
@@ -66,9 +182,11 @@ export function createGodotDurableObjectClass(config) {
 		constructor(ctx, env) {
 			super(ctx, env);
 			this.mod = null;
+			this.actorId = 0;
+			this.useMultiActor = false;
 			this.evBuf = 0;
 			this.readyPromise = null;
-			this.roomName = defaultName;
+			this.actorName = defaultName;
 			this.initMs = 0;
 			this.nextPeerId = 2;
 			this.peers = new Map();
@@ -78,49 +196,62 @@ export function createGodotDurableObjectClass(config) {
 			this.state = {};
 		}
 
-		mountFile(resPath, source) {
+		get roomName() {
+			return this.actorName;
+		}
+
+		set roomName(val) {
+			this.actorName = val;
+		}
+
+		_withSyncHost(fn) {
 			const mod = this.mod;
-			const bytes = typeof source === "string" ? new TextEncoder().encode(source) : source;
-			const ptr = mod._malloc(bytes.length);
-			if (!ptr && bytes.length > 0) {
-				throw new Error(`Failed to allocate buffer for ${resPath}`);
-			}
+			const prev = mod.onSyncHostCall;
+			mod.onSyncHostCall = (reqJson) => handleSyncHostCall(this.ctx, this.env, reqJson, syncHostCalls, this);
 			try {
-				mod.HEAPU8.set(bytes, ptr);
-				const rc = mod.ccall(
-					"godot_workers_mount_file",
-					"number",
-					["string", "number", "number"],
-					[resPath, ptr, bytes.length]
-				);
-				if (rc !== 0) {
-					throw new Error(`godot_workers_mount_file(${resPath}) failed with code ${rc}`);
-				}
+				return fn();
 			} finally {
-				mod._free(ptr);
+				mod.onSyncHostCall = prev;
 			}
 		}
 
+		mountFile(resPath, source) {
+			mountFileIntoModule(this.mod, resPath, source);
+		}
+
 		callNode(nodePath, method, argJson = "") {
-			const ptr = this.mod.ccall(
-				"godot_workers_call_node",
-				"number",
-				["string", "string", "string"],
-				[nodePath, method, argJson]
-			);
-			const str = this.mod.UTF8ToString(ptr);
-			this.mod._godot_workers_free_str(ptr);
+			const str = this._withSyncHost(() => {
+				const ptr = this.useMultiActor
+					? this.mod.ccall(
+						"godot_workers_actor_call_node",
+						"number",
+						["number", "string", "string", "string"],
+						[this.actorId, nodePath, method, argJson]
+					)
+					: this.mod.ccall(
+						"godot_workers_call_node",
+						"number",
+						["string", "string", "string"],
+						[nodePath, method, argJson]
+					);
+				const out = this.mod.UTF8ToString(ptr);
+				this.mod._godot_workers_free_str(ptr);
+				return out;
+			});
 			this.drainHostCalls();
 			return str;
 		}
 
 		drainHostCalls() {
 			const mod = this.mod;
-			if (!mod || typeof mod._godot_workers_pop_host_call !== "function") {
+			const popFn = this.useMultiActor ? mod?._godot_workers_actor_pop_host_call : mod?._godot_workers_pop_host_call;
+			if (!mod || typeof popFn !== "function") {
 				return;
 			}
 			while (true) {
-				const ptr = mod._godot_workers_pop_host_call();
+				const ptr = this.useMultiActor
+					? mod._godot_workers_actor_pop_host_call(this.actorId)
+					: mod._godot_workers_pop_host_call();
 				if (!ptr) {
 					break;
 				}
@@ -138,15 +269,19 @@ export function createGodotDurableObjectClass(config) {
 				const op = String(req.op || "");
 				const args = req.args || {};
 
-				const work = executeAsyncHostCall(this.ctx, this.env, op, args).then(
+				const work = executeAsyncHostCall(this.ctx, this.env, op, args, hostCalls, this).then(
 					(value) => {
 						const payload = JSON.stringify(value === undefined ? null : value);
-						mod.ccall("godot_workers_resolve_host_call", "number", ["number", "number", "string"], [callId, 1, payload]);
+						this._withSyncHost(() => {
+							mod.ccall("godot_workers_resolve_host_call", "number", ["number", "number", "string"], [callId, 1, payload]);
+						});
 						this.stepAndDrain();
 					},
 					(err) => {
 						const errMsg = String(err?.message || err);
-						mod.ccall("godot_workers_resolve_host_call", "number", ["number", "number", "string"], [callId, 0, errMsg]);
+						this._withSyncHost(() => {
+							mod.ccall("godot_workers_resolve_host_call", "number", ["number", "number", "string"], [callId, 0, errMsg]);
+						});
 						this.stepAndDrain();
 					}
 				);
@@ -157,51 +292,75 @@ export function createGodotDurableObjectClass(config) {
 			}
 		}
 
-		ensureReady(roomName) {
-			this.roomName = sanitizeRoomName(roomName, defaultName);
+		ensureReady(name) {
+			this.actorName = sanitizeActorName(name, defaultName);
 			if (!this.readyPromise) {
 				this.readyPromise = this.ctx.blockConcurrencyWhile(async () => {
 					const t0 = performance.now();
-					const mod = await instantiateGodotModule(wasmModule, createGodotWorkers);
-					mod.onSyncHostCall = (reqJson) => handleSyncHostCall(this.ctx, this.env, reqJson);
 
-					const initRc = mod._godot_workers_init();
-					if (initRc !== 0) {
-						throw new Error(`godot_workers_init failed with code ${initRc}`);
+					let mod = null;
+					if (sharedRuntime && isolation !== "per-actor") {
+						const sharedMod = await sharedRuntime.getModule();
+						if (typeof sharedMod._godot_workers_actor_create === "function") {
+							mod = sharedMod;
+							this.mod = mod;
+							this.useMultiActor = true;
+							sharedRuntime.ensureScriptsMounted(mod, scripts);
+							this.actorId = this._withSyncHost(() =>
+								mod.ccall("godot_workers_actor_create", "number", ["string", "string"], [mainScript, mainNodeName])
+							);
+							if (this.actorId <= 0) {
+								throw new Error(`godot_workers_actor_create(${mainScript}) failed with code ${this.actorId}`);
+							}
+						}
 					}
 
-					this.mod = mod;
+					if (!this.useMultiActor) {
+						mod = await instantiateGodotModule(wasmModule, createGodotWorkers);
+						mod.onSyncHostCall = (reqJson) => handleSyncHostCall(this.ctx, this.env, reqJson, syncHostCalls, this);
 
-					for (const [resPath, source] of Object.entries(scripts)) {
-						this.mountFile(resPath, source);
-					}
+						const initRc = mod._godot_workers_init();
+						if (initRc !== 0) {
+							throw new Error(`godot_workers_init failed with code ${initRc}`);
+						}
 
-					const mpRc = mod._godot_workers_mp_start_server();
-					if (mpRc !== 0) {
-						throw new Error(`godot_workers_mp_start_server failed with code ${mpRc}`);
-					}
+						this.mod = mod;
 
-					const loadRc = mod.ccall(
-						"godot_workers_load_node_script",
-						"number",
-						["string", "string"],
-						[mainScript, mainNodeName]
-					);
-					if (loadRc !== 0) {
-						throw new Error(`godot_workers_load_node_script(${mainScript}) failed with code ${loadRc}`);
+						for (const [resPath, source] of Object.entries(scripts)) {
+							this.mountFile(resPath, source);
+						}
+
+						const mpRc = mod._godot_workers_mp_start_server();
+						if (mpRc !== 0) {
+							throw new Error(`godot_workers_mp_start_server failed with code ${mpRc}`);
+						}
+
+						const loadRc = mod.ccall(
+							"godot_workers_load_node_script",
+							"number",
+							["string", "string"],
+							[mainScript, mainNodeName]
+						);
+						if (loadRc !== 0) {
+							throw new Error(`godot_workers_load_node_script(${mainScript}) failed with code ${loadRc}`);
+						}
 					}
 
 					this.evBuf = mod._malloc(16);
 					this.lastStepMs = performance.now();
 
 					if (initMethod) {
-						this.callNode(mainNodeName, initMethod, this.roomName);
+						this.callNode(mainNodeName, initMethod, this.actorName);
 					}
-					if (onInitRoom) {
-						await onInitRoom(this);
+					if (initHook) {
+						await initHook(this);
 					}
 
-					const stepRc = mod._godot_workers_step(0.0);
+					const stepRc = this._withSyncHost(() =>
+						this.useMultiActor
+							? mod._godot_workers_actor_step(this.actorId, 0.0)
+							: mod._godot_workers_step(0.0)
+					);
 					if (stepRc < 0) {
 						throw new Error(`initial godot_workers_step failed with code ${stepRc}`);
 					}
@@ -209,7 +368,7 @@ export function createGodotDurableObjectClass(config) {
 					this.drainHostCalls();
 
 					this.initMs = Number((performance.now() - t0).toFixed(1));
-					console.log(`[GodotDO:${this.roomName}] initialized in ${this.initMs}ms`);
+					console.log(`[GodotDO:${this.actorName}] initialized in ${this.initMs}ms (${this.useMultiActor ? `shared actor #${this.actorId}` : "dedicated"})`);
 
 					// If woken from Cloudflare WebSocket Hibernation, nudge any pre-hibernation sockets
 					// to reconnect cleanly so SceneMultiplayer's node-path cache stays in sync.
@@ -239,7 +398,11 @@ export function createGodotDurableObjectClass(config) {
 			const ptrOff = (evBuf + 8) >> 2;
 			const lenOff = (evBuf + 12) >> 2;
 
-			while (mod._godot_workers_pop_event(evBuf, evBuf + 4, evBuf + 8, evBuf + 12) === 1) {
+			while (
+				(this.useMultiActor
+					? mod._godot_workers_actor_pop_event(this.actorId, evBuf, evBuf + 4, evBuf + 8, evBuf + 12)
+					: mod._godot_workers_pop_event(evBuf, evBuf + 4, evBuf + 8, evBuf + 12)) === 1
+			) {
 				const heap32 = mod.HEAP32;
 				const heapu8 = mod.HEAPU8;
 				const kind = heap32[kOff];
@@ -274,7 +437,11 @@ export function createGodotDurableObjectClass(config) {
 			const now = performance.now();
 			const dt = Math.min(Math.max((now - this.lastStepMs) / 1000, 0), 0.1);
 			this.lastStepMs = now;
-			const rc = this.mod._godot_workers_step(dt);
+			const rc = this._withSyncHost(() =>
+				this.useMultiActor
+					? this.mod._godot_workers_actor_step(this.actorId, dt)
+					: this.mod._godot_workers_step(dt)
+			);
 			if (rc < 0) {
 				throw new Error(`godot_workers_step failed with code ${rc}`);
 			}
@@ -331,7 +498,9 @@ export function createGodotDurableObjectClass(config) {
 			}
 			try {
 				mod.HEAPU8.set(bytes, ptr);
-				const rc = mod._godot_workers_peer_packet(peerId, ptr, bytes.length);
+				const rc = this.useMultiActor
+					? mod._godot_workers_actor_peer_packet(this.actorId, peerId, ptr, bytes.length)
+					: mod._godot_workers_peer_packet(peerId, ptr, bytes.length);
 				if (rc !== 0) {
 					throw new Error(`godot_workers_peer_packet failed with code ${rc}`);
 				}
@@ -352,7 +521,11 @@ export function createGodotDurableObjectClass(config) {
 				onBeforePeerDisconnect(this, peerId);
 			}
 			if (this.mod) {
-				this.mod._godot_workers_peer_disconnect(peerId);
+				if (this.useMultiActor) {
+					this.mod._godot_workers_actor_peer_disconnect(this.actorId, peerId);
+				} else {
+					this.mod._godot_workers_peer_disconnect(peerId);
+				}
 				this.stepAndDrain();
 			}
 			if (onPeerDisconnect) {
@@ -434,7 +607,11 @@ export function createGodotDurableObjectClass(config) {
 					}
 
 					this.ensureTicker();
-					this.mod._godot_workers_peer_connect(peerId);
+					if (this.useMultiActor) {
+						this.mod._godot_workers_actor_peer_connect(this.actorId, peerId);
+					} else {
+						this.mod._godot_workers_peer_connect(peerId);
+					}
 					if (identity !== null && onPeerIdentityMethod) {
 						this.callNode(mainNodeName, onPeerIdentityMethod, JSON.stringify({ peer_id: peerId, identity }));
 					}
@@ -447,8 +624,8 @@ export function createGodotDurableObjectClass(config) {
 				}
 			}
 
-			if (onRoomFetch) {
-				const customRes = await onRoomFetch(this, request, url);
+			if (fetchHook) {
+				const customRes = await fetchHook(this, request, url);
 				if (customRes) {
 					return customRes;
 				}
