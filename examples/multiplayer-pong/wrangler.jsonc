@@ -6,15 +6,15 @@
   "durable_objects": {
     "bindings": [
       {
-        "name": "PONG_ROOM",
-        "class_name": "PongRoom"
+        "name": "PONG_ACTOR",
+        "class_name": "PongActor"
       }
     ]
   },
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["PongRoom"]
+      "new_sqlite_classes": ["PongActor"]
     }
   ],
   "rules": [

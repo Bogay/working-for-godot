@@ -1,10 +1,10 @@
 {
   "wasm": "./src/godot_workers.wasm",
-  "wasmJs": "./src/godot_workers.js",
-  "out": "./build/index.js",
+  "wasmGlue": "./src/godot_workers.js",
+  "outFile": "./build/index.js",
   "durableObjects": {
-    "PongRoom": {
-      "binding": "PONG_ROOM",
+    "PongActor": {
+      "binding": "PONG_ACTOR",
       "prefix": "/room/",
       "defaultName": "pong-1",
       "tickMs": 25,
