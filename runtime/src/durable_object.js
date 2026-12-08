@@ -10,9 +10,6 @@ export function extractActorName(pathname, prefix, fallback = "default") {
 	return sanitizeActorName(raw, fallback);
 }
 
-export const sanitizeRoomName = sanitizeActorName;
-export const extractRoomName = extractActorName;
-
 export function polyfillEmscriptenGlobals() {
 	if (typeof globalThis.self === "undefined") {
 		globalThis.self = globalThis;
@@ -161,8 +158,8 @@ export function createGodotDurableObjectClass(config) {
 		scripts = {},
 		mainScript = "res://server.gd",
 		mainNodeName = "Main",
-		roomPrefix = "/room/",
-		defaultRoom = "default",
+		actorPrefix = "/actor/",
+		defaultActor = "default",
 		tickMs = 0,
 		idleTimeoutMs = 0,
 		hibernation = false,
@@ -172,9 +169,7 @@ export function createGodotDurableObjectClass(config) {
 		hostCalls = null,
 		syncHostCalls = null,
 		onInit = null,
-		onInitRoom = null,
 		onFetch = null,
-		onRoomFetch = null,
 		onTick = null,
 		onPeerConnect = null,
 		onBeforePeerDisconnect = null,
@@ -183,10 +178,10 @@ export function createGodotDurableObjectClass(config) {
 		shouldKeepTicking = null,
 	} = config;
 
-	const initHook = onInit || onInitRoom;
-	const fetchHook = onFetch || onRoomFetch;
-	const wsPrefix = config.prefix !== undefined ? config.prefix : roomPrefix;
-	const defaultName = config.defaultName !== undefined ? config.defaultName : defaultRoom;
+	const initHook = onInit;
+	const fetchHook = onFetch;
+	const wsPrefix = config.prefix !== undefined ? config.prefix : actorPrefix;
+	const defaultName = config.defaultName !== undefined ? config.defaultName : defaultActor;
 
 	return class GodotDurableObject extends DurableObject {
 		constructor(ctx, env) {
@@ -206,14 +201,6 @@ export function createGodotDurableObjectClass(config) {
 			this.idleTimeoutMs = idleTimeoutMs;
 			this.lastStepMs = 0;
 			this.state = {};
-		}
-
-		get roomName() {
-			return this.actorName;
-		}
-
-		set roomName(val) {
-			this.actorName = val;
 		}
 
 		_withSyncHost(fn) {
@@ -532,7 +519,7 @@ export function createGodotDurableObjectClass(config) {
 		}
 
 		async alarm() {
-			await this.ensureReady(this.roomName);
+			await this.ensureReady(this.actorName);
 			if (onAlarmMethod) {
 				this.callNode(mainNodeName, onAlarmMethod, "");
 			}
@@ -629,7 +616,7 @@ export function createGodotDurableObjectClass(config) {
 			if (wsPrefix && url.pathname.startsWith(wsPrefix)) {
 				const upgrade = request.headers.get("Upgrade");
 				if (upgrade && upgrade.toLowerCase() === "websocket") {
-					await this.ensureReady(extractRoomName(url.pathname, wsPrefix, defaultName));
+					await this.ensureReady(extractActorName(url.pathname, wsPrefix, defaultName));
 
 					const pair = new WebSocketPair();
 					const [client, server] = Object.values(pair);
@@ -649,7 +636,7 @@ export function createGodotDurableObjectClass(config) {
 					if (useHibernation) {
 						this.ctx.acceptWebSocket(server);
 						if (typeof server.serializeAttachment === "function") {
-							server.serializeAttachment({ peerId, identity, roomName: this.roomName });
+							server.serializeAttachment({ peerId, identity, actorName: this.actorName });
 						}
 						this.peers.set(peerId, server);
 					} else {
@@ -692,7 +679,7 @@ export function createGodotDurableObjectClass(config) {
 			// Optional GDScript HTTP handler on the Durable Object (func on_http_fetch(req_json) -> json)
 			if (config.httpMethod) {
 				const nameHint = wsPrefix && url.pathname.startsWith(wsPrefix)
-					? extractRoomName(url.pathname, wsPrefix, defaultName)
+					? extractActorName(url.pathname, wsPrefix, defaultName)
 					: defaultName;
 				await this.ensureReady(nameHint);
 				const body = request.method !== "GET" && request.method !== "HEAD" ? await request.text() : "";
@@ -721,5 +708,3 @@ export function createGodotDurableObjectClass(config) {
 		}
 	};
 }
-
-export const createGodotRoomClass = createGodotDurableObjectClass;

@@ -4,7 +4,7 @@ A unified Cloudflare Workers + Durable Objects multiplayer game (**Edge Arena**)
 
 ## Project Layout
 
-- `src/index.js` — Cloudflare Worker router + `GodotRoom` Durable Object (20 Hz `SceneTree` tick, `/room/<name>` Godot WebSockets, `/spectate/<name>` spectator WebSockets, `/api/room/<name>`, `/api/health`).
+- `src/index.js` — Cloudflare Worker router + `GodotActor` Durable Object (20 Hz `SceneTree` tick, `/room/<name>` Godot WebSockets, `/spectate/<name>` spectator WebSockets, `/api/room/<name>`, `/api/health`).
 - `src/arena_server.gd` — Authoritative 20 Hz GDScript arena server (`@rpc` input/snapshots/coin pickups + AI bots).
 - `src/spectator.html` — Built-in Live Spectator & Lobby dashboard served at `GET /`.
 - `src/worker.gd` — Stateless HTTP GDScript handler (`/api/health`).
@@ -42,7 +42,7 @@ Verify Worker bundle + Static Assets dry-run locally:
 npm run deploy:dry-run
 ```
 
-Deploy everything (`GodotRoom` Worker + Static Assets `/play/`) in a single command:
+Deploy everything (`GodotActor` Worker + Static Assets `/play/`) in a single command:
 
 ```bash
 npm run build:client

@@ -16,11 +16,11 @@ function persistDirtyHistory(room) {
 		const parsed = JSON.parse(dirtyJson);
 		room.ctx.waitUntil(room.ctx.storage.put("history", parsed));
 	} catch (err) {
-		console.error(`[ChatRoom:${room.roomName}] failed to persist history:`, err);
+		console.error(`[ChatActor:${room.actorName}] failed to persist history:`, err);
 	}
 }
 
-const { GodotRoom, worker } = defineGodotWorker({
+const { GodotActor, worker } = defineGodotWorker({
 	wasmModule,
 	createGodotWorkers,
 	scripts: {
@@ -31,7 +31,8 @@ const { GodotRoom, worker } = defineGodotWorker({
 	},
 	mainScript: "res://chat_server.gd",
 	httpScript: workerScriptSource,
-	defaultRoom: "lobby",
+	actorPrefix: "/room/",
+	defaultActor: "lobby",
 	tickMs: 0, // 100% event-driven Durable Object — zero polling overhead
 	auth: authPresets.jwt({
 		secretEnv: "JWT_SECRET",
@@ -43,8 +44,8 @@ const { GodotRoom, worker } = defineGodotWorker({
 		indexPath: "/index.html",
 	},
 
-	async onInitRoom(room) {
-		room.callNode("Main", "set_room_name", room.roomName);
+	async onInit(room) {
+		room.callNode("Main", "set_room_name", room.actorName);
 		const stored = await room.ctx.storage.get("history");
 		if (Array.isArray(stored) && stored.length > 0) {
 			room.callNode("Main", "load_history_json", JSON.stringify(stored));
@@ -59,13 +60,13 @@ const { GodotRoom, worker } = defineGodotWorker({
 		persistDirtyHistory(room);
 	},
 
-	async onRoomFetch(room, request, url) {
+	async onFetch(room, request, url) {
 		if (url.pathname.startsWith("/api/room/") && request.method === "GET") {
 			const roomName = url.pathname.slice("/api/room/".length).split("/")[0] || "lobby";
 			await room.ensureReady(roomName);
 			const stateJson = room.callNode("Main", "get_state_json", "");
 			return Response.json({
-				room: room.roomName,
+				room: room.actorName,
 				initMs: room.initMs,
 				peers: room.peers.size,
 				state: JSON.parse(stateJson),
@@ -99,13 +100,13 @@ const { GodotRoom, worker } = defineGodotWorker({
 		}
 
 		if (url.pathname.startsWith("/api/room/")) {
-			const roomName = helpers.extractRoomName(url.pathname, "/api/room/");
-			return helpers.getRoomStub(env, roomName).fetch(request);
+			const actorName = helpers.extractActorName(url.pathname, "/api/room/");
+			return helpers.getActorStub(env, actorName).fetch(request);
 		}
 
 		return null;
 	},
 });
 
-export { GodotRoom };
+export { GodotActor };
 export default worker;

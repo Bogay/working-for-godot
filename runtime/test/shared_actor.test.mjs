@@ -200,7 +200,6 @@ test("shared pre-warmed runtime hosts multiple isolated actors on one WASM insta
 	assert.equal(a1.actorId, 1);
 	assert.equal(a2.actorId, 2);
 	assert.equal(a1.actorName, "actor-one");
-	assert.equal(a1.roomName, "actor-one", "roomName alias stays in sync with actorName");
 	assert.deepEqual(initializedNames, ["actor-one", "actor-two"]);
 
 	const r1 = JSON.parse(a1.callNode("Main", "ping", "1"));

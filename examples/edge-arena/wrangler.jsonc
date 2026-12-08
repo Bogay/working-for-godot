@@ -11,15 +11,15 @@
   "durable_objects": {
     "bindings": [
       {
-        "name": "GODOT_ROOM",
-        "class_name": "GodotRoom"
+        "name": "GODOT_ACTOR",
+        "class_name": "GodotActor"
       }
     ]
   },
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["GodotRoom"]
+      "new_sqlite_classes": ["GodotActor"]
     }
   ],
   "rules": [
