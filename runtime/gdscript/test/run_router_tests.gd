@@ -7,6 +7,7 @@ const HttpResponse = preload("../router/http_response.gd")
 const RouteContext = preload("../router/route_context.gd")
 const AppRouter = preload("../router/app_router.gd")
 const WorkersAdapter = preload("../adapters/workers_adapter.gd")
+const DedicatedAdapter = preload("../adapters/dedicated_adapter.gd")
 
 var _passed := 0
 var _failed := 0
@@ -64,6 +65,7 @@ func _init() -> void:
 	_test_mount_actor_and_directives()
 	_test_ssr_and_sdui_renderers()
 	_test_workers_adapter_and_actor_json()
+	_test_dedicated_adapter()
 
 	print("WfgRouter GDScript tests: %d passed, %d failed" % [_passed, _failed])
 	quit(0 if _failed == 0 else 1)
@@ -240,3 +242,56 @@ func _test_workers_adapter_and_actor_json() -> void:
 	var actor_res: Dictionary = JSON.parse_string(actor_res_str)
 	_assert_eq(int(actor_res["status"]), 200, "handle_json_request status")
 	_assert_eq(JSON.parse_string(actor_res["body"])["pong"], true, "handle_json_request body")
+
+
+class FakeDedicatedActor extends RefCounted:
+	var actor_name: String = ""
+	var hits: int = 0
+
+	func _init(p_name: String) -> void:
+		actor_name = p_name
+
+	func on_http_fetch(req_json: String) -> String:
+		hits += 1
+		var req: Dictionary = JSON.parse_string(req_json)
+		return JSON.stringify({
+			"status": 200,
+			"body": { "actor": actor_name, "path": req.get("path", ""), "hits": hits },
+		})
+
+
+func _test_dedicated_adapter() -> void:
+	var app := AppRouter.new()
+	app.mount_actor("/actor/:id", "GAME_ACTOR", { "strip_prefix": true })
+	app.on_get("/health", func(c: RouteContext) -> HttpResponse:
+		return c.json({ "ok": true })
+	)
+
+	var adapter := DedicatedAdapter.new(app)
+	adapter.register_actor("GAME_ACTOR", func(actor_name: String):
+		return FakeDedicatedActor.new(actor_name)
+	)
+
+	# Actor routing + stateful reuse + path rewrite
+	var r1 := adapter.handle_request(HttpRequest.new("GET", "/actor/arena-1/state"))
+	_assert_eq(r1.status, 200, "DedicatedAdapter actor dispatch status")
+	var d1: Dictionary = JSON.parse_string(r1.body)
+	_assert_eq(d1["actor"], "arena-1", "DedicatedAdapter resolves actor name")
+	_assert_eq(d1["path"], "/state", "DedicatedAdapter rewrites path")
+	_assert_eq(int(d1["hits"]), 1, "DedicatedAdapter first hit")
+
+	var r2 := adapter.handle_request(HttpRequest.new("POST", "/actor/arena-1/reset"))
+	var d2: Dictionary = JSON.parse_string(r2.body)
+	_assert_eq(int(d2["hits"]), 2, "DedicatedAdapter reuses same actor instance")
+	_assert_eq(d2["path"], "/reset", "DedicatedAdapter rewrites second path")
+
+	# HTTP/1.1 wire parsing & formatting
+	var parsed := DedicatedAdapter.parse_http1_request("POST /health?v=1 HTTP/1.1\r\nHost: localhost\r\nX-Test: yes\r\n\r\n{\"a\":1}")
+	_assert_eq(parsed.method, "POST", "HTTP/1.1 method")
+	_assert_eq(parsed.path, "/health", "HTTP/1.1 path")
+	_assert_eq(parsed.header("x-test"), "yes", "HTTP/1.1 header")
+	_assert_eq(parsed.body, "{\"a\":1}", "HTTP/1.1 body")
+
+	var wire := DedicatedAdapter.format_http1_response(HttpResponse.text("hi", 200)).get_string_from_utf8()
+	_assert_true(wire.begins_with("HTTP/1.1 200 OK\r\n"), "HTTP/1.1 status line")
+	_assert_true(wire.ends_with("\r\n\r\nhi"), "HTTP/1.1 body")
