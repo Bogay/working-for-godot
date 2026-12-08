@@ -8,28 +8,34 @@ import {
 	sanitizeActorName,
 } from "./durable_object.js";
 
+const DIRECTIVE_HEADER = "x-wfg-directive";
+
 /**
- * Vite-style declarative entry point for a Godot 4 + Cloudflare Workers app.
+ * Declarative entry point for a Godot 4 + Cloudflare Workers app.
  *
- * Supports both:
- *  - Multi-DO: `durableObjects: { ChatRoom: { binding, prefix, scripts, mainScript, ... }, ... }`
- *  - Single-DO shorthand: `scripts, mainScript, roomBinding, roomPrefix, defaultRoom`
+ * Supports:
+ *  - Multi-DO: `durableObjects: { ChatActor: { binding, prefix, scripts, mainScript, ... }, ... }`
+ *  - Single-DO shorthand: `scripts, mainScript, actorBinding, actorPrefix, defaultActor`
+ *  - GDScript-first Hono-style routing: `httpScript, httpRouter: true` (executes `x-wfg-directive`
+ *    responses from `WfgRouter` + `WfgWorkersAdapter` for Actor forwarding & static assets)
  *
- * Returns `{ durableObjects, GodotRoom, worker }` ready to re-export from src/index.js.
+ * Returns `{ durableObjects, GodotActor, worker, ready }` ready to re-export from src/index.js.
  */
 export function defineGodotWorker(config) {
 	const {
 		wasmModule,
 		createGodotWorkers,
 		httpScript = null,
+		httpRouter = false,
 		isolation = "shared",
 		prewarm = true,
 		hostCalls = null,
 		syncHostCalls = null,
-		roomBinding = "GODOT_ROOM",
-		roomPrefix = "/room/",
-		defaultRoom = "default",
+		actorBinding = "GODOT_ACTOR",
+		actorPrefix = "/actor/",
+		defaultActor = "default",
 		auth = authPresets.none(),
+		authMap = null,
 		onHttpFetch = null,
 		spaFallback = null,
 		durableObjects: durableObjectSpecs = null,
@@ -46,13 +52,12 @@ export function defineGodotWorker(config) {
 				precompileScripts.push(spec.mainScript);
 			}
 		}
-	} else {
-		if (config.scripts) {
-			Object.assign(allScripts, config.scripts);
-		}
-		if (config.mainScript) {
-			precompileScripts.push(config.mainScript);
-		}
+	}
+	if (config.scripts) {
+		Object.assign(allScripts, config.scripts);
+	}
+	if (config.mainScript && (!durableObjectSpecs || Object.keys(durableObjectSpecs).length === 0)) {
+		precompileScripts.push(config.mainScript);
 	}
 
 	const sharedRuntime =
@@ -98,24 +103,24 @@ export function defineGodotWorker(config) {
 			}
 		}
 	} else {
-		const GodotRoom = createGodotDurableObjectClass({
+		const GodotActor = createGodotDurableObjectClass({
 			sharedRuntime,
 			isolation,
 			...config,
 		});
-		durableObjects.GodotRoom = GodotRoom;
-		if (roomPrefix) {
+		durableObjects.GodotActor = GodotActor;
+		if (actorPrefix) {
 			routes.push({
-				className: "GodotRoom",
-				binding: roomBinding,
-				prefix: roomPrefix,
-				defaultName: defaultRoom,
+				className: "GodotActor",
+				binding: actorBinding,
+				prefix: actorPrefix,
+				defaultName: defaultActor,
 				auth,
 			});
 		}
 	}
 
-	const primaryDoClass = durableObjects.GodotRoom || Object.values(durableObjects)[0] || null;
+	const primaryDoClass = durableObjects.GodotActor || Object.values(durableObjects)[0] || null;
 
 	let httpRuntimePromise = null;
 	async function getHttpRuntime(env) {
@@ -154,17 +159,112 @@ export function defineGodotWorker(config) {
 		return binding.get(id);
 	}
 
-	function getRoomStub(env, roomName) {
-		return getDurableObjectStub(env, roomBinding, roomName, defaultRoom);
+	function getActorStub(env, actorName) {
+		return getDurableObjectStub(env, actorBinding, actorName, defaultActor);
+	}
+
+	function resolveAuthVerifier(authName) {
+		if (authName === "none" || authName === false) {
+			return authPresets.none();
+		}
+		if (typeof authName === "string" && authMap && authMap[authName]) {
+			return authMap[authName];
+		}
+		return auth;
+	}
+
+	async function forwardToActor(request, env, { binding, name, defaultName = defaultActor, auth: authKey, rewrite_path }) {
+		const verifier = resolveAuthVerifier(authKey);
+		const authRes = await verifier.verify(request, env);
+		if (!authRes.ok) {
+			return new Response(authRes.error || "Unauthorized", { status: authRes.status ?? 401 });
+		}
+
+		const targetBinding = binding || actorBinding;
+		const stub = getDurableObjectStub(env, targetBinding, name, defaultName);
+
+		let forwardReq = request;
+		const needsRewrite = typeof rewrite_path === "string" && rewrite_path.length > 0;
+		const hasIdentity = authRes.identity !== null && authRes.identity !== undefined;
+
+		if (needsRewrite || hasIdentity) {
+			const headers = new Headers(request.headers);
+			if (hasIdentity) {
+				headers.set("X-Godot-Identity", JSON.stringify(authRes.identity));
+			}
+			if (needsRewrite) {
+				const rewrittenUrl = new URL(request.url);
+				rewrittenUrl.pathname = rewrite_path.startsWith("/") ? rewrite_path : `/${rewrite_path}`;
+				forwardReq = new Request(rewrittenUrl.toString(), new Request(request, { headers }));
+			} else {
+				forwardReq = new Request(request, { headers });
+			}
+		}
+
+		return stub.fetch(forwardReq);
+	}
+
+	function tryServeSpaFallback(request, env, url, cfg) {
+		if (!cfg || !env?.ASSETS || request.method !== "GET") {
+			return null;
+		}
+		const prefix = cfg.prefix || "/";
+		const excludePrefixes = cfg.excludePrefixes || ["/api/"];
+		const excluded = excludePrefixes.some((ex) => url.pathname.startsWith(ex));
+		if (!excluded && url.pathname.startsWith(prefix) && !url.pathname.split("/").pop().includes(".")) {
+			const indexUrl = new URL(cfg.indexPath || "/index.html", url.origin);
+			return env.ASSETS.fetch(new Request(indexUrl, request));
+		}
+		return null;
+	}
+
+	async function invokeGdscriptFetch(request, env, url) {
+		const mod = await getHttpRuntime(env);
+		if (!mod) {
+			return null;
+		}
+
+		const upgrade = request.headers.get("Upgrade");
+		const isWs = Boolean(upgrade && upgrade.toLowerCase() === "websocket");
+		const effectiveMethod = isWs ? "WS" : request.method;
+		const body = !isWs && request.method !== "GET" && request.method !== "HEAD" ? await request.clone().text() : "";
+
+		const ptr = mod.ccall(
+			"godot_workers_call_fetch",
+			"number",
+			["string", "string", "string"],
+			[effectiveMethod, request.url, body]
+		);
+		const jsonStr = mod.UTF8ToString(ptr);
+		mod._godot_workers_free_str(ptr);
+
+		const result = JSON.parse(jsonStr);
+		const rawHeaders = result.headers ?? {};
+		const directive = rawHeaders[DIRECTIVE_HEADER] ?? rawHeaders["X-Wfg-Directive"] ?? null;
+
+		if (directive === "next") {
+			return null;
+		}
+		if (directive === "actor") {
+			const meta = result.body ? JSON.parse(result.body) : {};
+			return forwardToActor(request, env, meta);
+		}
+		if (directive === "asset") {
+			const meta = result.body ? JSON.parse(result.body) : {};
+			const assetRes = tryServeSpaFallback(request, env, url, meta);
+			return assetRes || new Response("Not Found", { status: 404 });
+		}
+
+		return new Response(result.body ?? "", {
+			status: result.status ?? 200,
+			headers: rawHeaders,
+		});
 	}
 
 	const helpers = {
-		sanitizeActorName: (raw) => sanitizeActorName(raw, defaultRoom),
-		extractActorName: (pathname, prefix) => extractActorName(pathname, prefix, defaultRoom),
-		sanitizeRoomName: (raw) => sanitizeActorName(raw, defaultRoom),
-		extractRoomName: (pathname, prefix) => extractActorName(pathname, prefix, defaultRoom),
-		getActorStub: getRoomStub,
-		getRoomStub,
+		sanitizeActorName: (raw) => sanitizeActorName(raw, defaultActor),
+		extractActorName: (pathname, prefix) => extractActorName(pathname, prefix, defaultActor),
+		getActorStub,
 		getDurableObjectStub,
 		verifyAuth: (request, env) => auth.verify(request, env),
 	};
@@ -172,6 +272,13 @@ export function defineGodotWorker(config) {
 	const worker = {
 		async fetch(request, env, ctx) {
 			const url = new URL(request.url);
+
+			if (httpRouter && httpScript) {
+				const routedRes = await invokeGdscriptFetch(request, env, url);
+				if (routedRes) {
+					return routedRes;
+				}
+			}
 
 			if (onHttpFetch) {
 				const customRes = await onHttpFetch(request, env, ctx, helpers);
@@ -198,38 +305,21 @@ export function defineGodotWorker(config) {
 				}
 			}
 
-			if (spaFallback && env.ASSETS && request.method === "GET") {
-				const prefix = spaFallback.prefix || "/";
-				const excludePrefixes = spaFallback.excludePrefixes || ["/api/"];
-				const excluded = excludePrefixes.some((ex) => url.pathname.startsWith(ex));
-				if (!excluded && url.pathname.startsWith(prefix) && !url.pathname.split("/").pop().includes(".")) {
-					const indexUrl = new URL(spaFallback.indexPath || "/index.html", url.origin);
-					return env.ASSETS.fetch(new Request(indexUrl, request));
+			const spaRes = tryServeSpaFallback(request, env, url, spaFallback);
+			if (spaRes) {
+				return spaRes;
+			}
+
+			if (!httpRouter) {
+				const gdRes = await invokeGdscriptFetch(request, env, url);
+				if (gdRes) {
+					return gdRes;
 				}
 			}
 
-			const mod = await getHttpRuntime(env);
-			if (!mod) {
-				return new Response("Not Found", { status: 404 });
-			}
-
-			const body = request.method !== "GET" && request.method !== "HEAD" ? await request.text() : "";
-			const ptr = mod.ccall(
-				"godot_workers_call_fetch",
-				"number",
-				["string", "string", "string"],
-				[request.method, request.url, body]
-			);
-			const jsonStr = mod.UTF8ToString(ptr);
-			mod._godot_workers_free_str(ptr);
-
-			const result = JSON.parse(jsonStr);
-			return new Response(result.body ?? "", {
-				status: result.status ?? 200,
-				headers: result.headers ?? {},
-			});
+			return new Response("Not Found", { status: 404 });
 		},
 	};
 
-	return { durableObjects, GodotActor: primaryDoClass, GodotRoom: primaryDoClass, worker, ready };
+	return { durableObjects, GodotActor: primaryDoClass, worker, ready };
 }
