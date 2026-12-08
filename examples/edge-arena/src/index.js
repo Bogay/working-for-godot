@@ -1,6 +1,14 @@
 import { defineGodotWorker, authPresets } from "../../../runtime/src/index.js";
 import wasmModule from "./godot_workers.wasm";
 import createGodotWorkers from "./godot_workers.js";
+import routeMatchSource from "../../../runtime/gdscript/router/route_match.gd";
+import routeLocationSource from "../../../runtime/gdscript/router/route_location.gd";
+import httpRequestSource from "../../../runtime/gdscript/router/http_request.gd";
+import httpResponseSource from "../../../runtime/gdscript/router/http_response.gd";
+import routeContextSource from "../../../runtime/gdscript/router/route_context.gd";
+import appRouterSource from "../../../runtime/gdscript/router/app_router.gd";
+import workersAdapterSource from "../../../runtime/gdscript/adapters/workers_adapter.gd";
+import appSource from "./app.gd";
 import workerScriptSource from "./worker.gd";
 import arenaServerSource from "./arena_server.gd";
 import spectatorHtml from "./spectator.html";
@@ -20,7 +28,7 @@ function buildSpectatorPayload(room) {
 	st.botCount = state?.bot_count ?? st.botCount;
 	return {
 		type: "snapshot",
-		room: room.roomName,
+		room: room.actorName,
 		initMs: room.initMs,
 		peers: room.peers.size,
 		bots: st.botCount,
@@ -72,21 +80,31 @@ function handleControlAction(room, action, extraArg = "") {
 	return result;
 }
 
-const { GodotRoom, worker, ready } = defineGodotWorker({
+const { GodotActor, worker, ready } = defineGodotWorker({
 	wasmModule,
 	createGodotWorkers,
 	scripts: {
+		"res://wfg/router/route_match.gd": routeMatchSource,
+		"res://wfg/router/route_location.gd": routeLocationSource,
+		"res://wfg/router/http_request.gd": httpRequestSource,
+		"res://wfg/router/http_response.gd": httpResponseSource,
+		"res://wfg/router/route_context.gd": routeContextSource,
+		"res://wfg/router/app_router.gd": appRouterSource,
+		"res://wfg/adapters/workers_adapter.gd": workersAdapterSource,
+		"res://app.gd": appSource,
 		"res://arena_server.gd": arenaServerSource,
 	},
 	mainScript: "res://arena_server.gd",
 	httpScript: workerScriptSource,
-	defaultRoom: "arena-1",
+	httpRouter: true,
+	actorPrefix: "/room/",
+	defaultActor: "arena-1",
 	tickMs: 50,
 	auth: authPresets.none(),
 
-	onInitRoom(room) {
+	onInit(room) {
 		ensureArenaState(room);
-		room.callNode("Main", "set_room_name", room.roomName);
+		room.callNode("Main", "set_room_name", room.actorName);
 	},
 
 	shouldKeepTicking(room) {
@@ -110,7 +128,7 @@ const { GodotRoom, worker, ready } = defineGodotWorker({
 		broadcastSpectatorState(room);
 	},
 
-	async onRoomFetch(room, request, url) {
+	async onFetch(room, request, url) {
 		if (url.pathname.startsWith("/spectate/")) {
 			const upgrade = request.headers.get("Upgrade");
 			if (!upgrade || upgrade.toLowerCase() !== "websocket") {
@@ -176,28 +194,17 @@ const { GodotRoom, worker, ready } = defineGodotWorker({
 		return null;
 	},
 
-	async onHttpFetch(request, env, _ctx, helpers) {
+	async onHttpFetch(request) {
 		const url = new URL(request.url);
 		if (url.pathname === "/" && request.method === "GET") {
 			return new Response(spectatorHtml, {
 				headers: { "content-type": "text/html; charset=utf-8" },
 			});
 		}
-		if (url.pathname === "/play" && request.method === "GET") {
-			return Response.redirect(`${url.origin}/play/${url.search}`, 302);
-		}
-		if (url.pathname.startsWith("/spectate/")) {
-			const roomName = helpers.extractRoomName(url.pathname, "/spectate/");
-			return helpers.getRoomStub(env, roomName).fetch(request);
-		}
-		if (url.pathname.startsWith("/api/room/")) {
-			const roomName = helpers.extractRoomName(url.pathname, "/api/room/");
-			return helpers.getRoomStub(env, roomName).fetch(request);
-		}
 		return null;
 	},
 });
 await ready;
 
-export { GodotRoom };
+export { GodotActor };
 export default worker;
