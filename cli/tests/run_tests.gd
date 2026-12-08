@@ -56,6 +56,10 @@ func _test_build_cmd() -> void:
 		"wasm": "./dist/godot_workers.wasm",
 		"wasmGlue": "./dist/godot_workers.js",
 		"httpScript": "./src/http.gd",
+		"httpRouter": true,
+		"scripts": {
+			"res://app.gd": "./src/http.gd",
+		},
 		"auth": {"preset": "jwt", "issuer": "test"},
 		"spaFallback": {"prefix": "/", "indexPath": "/index.html"},
 		"durableObjects": {
@@ -85,6 +89,8 @@ func _test_build_cmd() -> void:
 	_assert_true(code.contains('import _gdScript1 from "../src/server.gd";'), "imports DO script as _gdScript1")
 	_assert_eq(code.count('from "../src/http.gd"'), 1, "deduplicates repeated script imports")
 	_assert_true(code.contains("httpScript: _gdScript0,"), "wires httpScript to _gdScript0")
+	_assert_true(code.contains("httpRouter: true,"), "wires httpRouter flag")
+	_assert_true(code.contains('"res://app.gd": _gdScript0,'), "wires top-level scripts map")
 	_assert_true(code.contains('"res://server.gd": _gdScript1,'), "wires DO server script to _gdScript1")
 	_assert_true(code.contains('"res://shared.gd": _gdScript0,'), "reuses _gdScript0 for shared script")
 	_assert_true(code.contains("authPresets.jwt("), "renders jwt auth preset")

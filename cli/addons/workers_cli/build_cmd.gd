@@ -107,6 +107,15 @@ static func generate_worker_entry(config_path: String, out_path_override: String
 	if cfg.has("httpScript") and cfg["httpScript"] != null and not str(cfg["httpScript"]).is_empty():
 		http_script_expr = register_script.call(str(cfg["httpScript"]))
 
+	var top_script_lines: PackedStringArray = []
+	var top_scripts_map: Variant = cfg.get("scripts", null)
+	if top_scripts_map is Dictionary:
+		for res_path_key in top_scripts_map.keys():
+			var res_path := str(res_path_key)
+			var rel_file := str(top_scripts_map[res_path_key])
+			var var_name: String = register_script.call(rel_file)
+			top_script_lines.append("\t\t%s: %s," % [JSON.stringify(res_path), var_name])
+
 	var host_calls_expr := ""
 	if cfg.has("hostCalls") and cfg["hostCalls"] != null and not str(cfg["hostCalls"]).strip_edges().is_empty():
 		var hc_path := WorkersPathUtil.resolve_path(project_dir, str(cfg["hostCalls"]))
@@ -195,6 +204,10 @@ static func generate_worker_entry(config_path: String, out_path_override: String
 	lines.append("\twasmModule,")
 	lines.append("\tcreateGodotWorkers,")
 	lines.append("\thttpScript: %s," % http_script_expr)
+	if cfg.has("httpRouter") and cfg["httpRouter"] != null:
+		lines.append("\thttpRouter: %s," % ("true" if bool(cfg["httpRouter"]) else "false"))
+	if not top_script_lines.is_empty():
+		lines.append("\tscripts: {\n%s\n\t}," % "\n".join(top_script_lines))
 	lines.append("\tauth: %s," % str(top_auth["expr"]))
 	if cfg.has("isolation") and cfg["isolation"] != null and not str(cfg["isolation"]).is_empty():
 		lines.append("\tisolation: %s," % JSON.stringify(str(cfg["isolation"])))
