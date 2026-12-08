@@ -64,28 +64,44 @@ class CFRequest : public RefCounted {
 	String method;
 	String url;
 	String body;
+	Dictionary headers;
 
 protected:
 	static void _bind_methods() {
 		ClassDB::bind_method(D_METHOD("get_method"), &CFRequest::get_method);
 		ClassDB::bind_method(D_METHOD("get_url"), &CFRequest::get_url);
 		ClassDB::bind_method(D_METHOD("get_body"), &CFRequest::get_body);
+		ClassDB::bind_method(D_METHOD("get_headers"), &CFRequest::get_headers);
+		ClassDB::bind_method(D_METHOD("get_header", "name", "default_value"), &CFRequest::get_header, DEFVAL(String()));
 
 		ADD_PROPERTY(PropertyInfo(Variant::STRING, "method"), "", "get_method");
 		ADD_PROPERTY(PropertyInfo(Variant::STRING, "url"), "", "get_url");
 		ADD_PROPERTY(PropertyInfo(Variant::STRING, "body"), "", "get_body");
+		ADD_PROPERTY(PropertyInfo(Variant::DICTIONARY, "headers"), "", "get_headers");
 	}
 
 public:
-	void setup(const String &p_method, const String &p_url, const String &p_body) {
+	void setup(const String &p_method, const String &p_url, const String &p_body, const Dictionary &p_headers = Dictionary()) {
 		method = p_method;
 		url = p_url;
 		body = p_body;
+		headers = p_headers;
 	}
 
 	String get_method() const { return method; }
 	String get_url() const { return url; }
 	String get_body() const { return body; }
+	Dictionary get_headers() const { return headers; }
+	String get_header(const String &p_name, const String &p_default = String()) const {
+		String key = p_name.to_lower();
+		if (headers.has(key)) {
+			return String(headers[key]);
+		}
+		if (headers.has(p_name)) {
+			return String(headers[p_name]);
+		}
+		return p_default;
+	}
 };
 
 class CFResponse : public RefCounted {
@@ -636,7 +652,7 @@ EMSCRIPTEN_KEEPALIVE int godot_workers_load_gdscript(const char *p_source) {
 	return 0;
 }
 
-EMSCRIPTEN_KEEPALIVE char *godot_workers_call_fetch(const char *p_method, const char *p_url, const char *p_body) {
+EMSCRIPTEN_KEEPALIVE char *godot_workers_call_fetch_ex(const char *p_method, const char *p_url, const char *p_body, const char *p_headers_json) {
 	Dictionary out;
 	if (!initialized || !worker_instance) {
 		out["status"] = 500;
@@ -644,12 +660,21 @@ EMSCRIPTEN_KEEPALIVE char *godot_workers_call_fetch(const char *p_method, const 
 		return alloc_c_str(JSON::stringify(out));
 	}
 
+	Dictionary req_headers;
+	if (p_headers_json && p_headers_json[0] != '\0') {
+		Variant parsed = JSON::parse_string(String::utf8(p_headers_json));
+		if (parsed.get_type() == Variant::DICTIONARY) {
+			req_headers = parsed;
+		}
+	}
+
 	Ref<CFRequest> req;
 	req.instantiate();
 	req->setup(
 			p_method ? String::utf8(p_method) : String("GET"),
 			p_url ? String::utf8(p_url) : String("/"),
-			p_body ? String::utf8(p_body) : String(""));
+			p_body ? String::utf8(p_body) : String(""),
+			req_headers);
 
 	Variant arg = req;
 	const Variant *args[1] = { &arg };
@@ -670,6 +695,10 @@ EMSCRIPTEN_KEEPALIVE char *godot_workers_call_fetch(const char *p_method, const 
 	}
 
 	return alloc_c_str(JSON::stringify(out));
+}
+
+EMSCRIPTEN_KEEPALIVE char *godot_workers_call_fetch(const char *p_method, const char *p_url, const char *p_body) {
+	return godot_workers_call_fetch_ex(p_method, p_url, p_body, "{}");
 }
 
 EMSCRIPTEN_KEEPALIVE void godot_workers_free_str(char *p_ptr) {

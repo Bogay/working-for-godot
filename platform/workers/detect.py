@@ -166,6 +166,7 @@ def configure(env: "SConsEnvironment"):
         "_godot_workers_reseed_rng",
         "_godot_workers_load_gdscript",
         "_godot_workers_call_fetch",
+        "_godot_workers_call_fetch_ex",
         "_godot_workers_free_str",
         "_godot_workers_mount_file",
         "_godot_workers_precompile_script",

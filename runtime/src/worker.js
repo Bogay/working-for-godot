@@ -1,5 +1,5 @@
 import { authPresets } from "./auth.js";
-import { handleSyncHostCall } from "./host_bridge.js";
+import { executeAsyncHostCall, handleSyncHostCall } from "./host_bridge.js";
 import {
 	createGodotDurableObjectClass,
 	createSharedGodotRuntime,
@@ -218,7 +218,51 @@ export function defineGodotWorker(config) {
 		return null;
 	}
 
-	async function invokeGdscriptFetch(request, env, url) {
+	function drainHttpHostCalls(mod, env, ctx) {
+		if (!mod || typeof mod._godot_workers_poll_host_call !== "function") {
+			return;
+		}
+		for (let i = 0; i < 64; i++) {
+			const ptr = mod._godot_workers_poll_host_call();
+			if (!ptr) {
+				break;
+			}
+			const reqJson = mod.UTF8ToString(ptr);
+			mod._godot_workers_free_str(ptr);
+			if (!reqJson) {
+				break;
+			}
+			let parsed;
+			try {
+				parsed = JSON.parse(reqJson);
+			} catch (_) {
+				continue;
+			}
+			const callId = Number(parsed?.id || 0);
+			const op = String(parsed?.op || "");
+			const args = parsed?.args || {};
+			if (!callId || !op) {
+				continue;
+			}
+			const work = executeAsyncHostCall(null, env, op, args, hostCalls, null).then(
+				(value) => {
+					const payload = JSON.stringify(value === undefined ? null : value);
+					mod.ccall("godot_workers_resolve_host_call", "number", ["number", "number", "string"], [callId, 1, payload]);
+					drainHttpHostCalls(mod, env, ctx);
+				},
+				(err) => {
+					const errMsg = String(err?.message || err);
+					mod.ccall("godot_workers_resolve_host_call", "number", ["number", "number", "string"], [callId, 0, errMsg]);
+					drainHttpHostCalls(mod, env, ctx);
+				}
+			);
+			if (typeof ctx?.waitUntil === "function") {
+				ctx.waitUntil(work);
+			}
+		}
+	}
+
+	async function invokeGdscriptFetch(request, env, ctx, url) {
 		const mod = await getHttpRuntime(env);
 		if (!mod) {
 			return null;
@@ -228,15 +272,24 @@ export function defineGodotWorker(config) {
 		const isWs = Boolean(upgrade && upgrade.toLowerCase() === "websocket");
 		const effectiveMethod = isWs ? "WS" : request.method;
 		const body = !isWs && request.method !== "GET" && request.method !== "HEAD" ? await request.clone().text() : "";
+		const reqHeaders = Object.fromEntries(request.headers.entries());
 
-		const ptr = mod.ccall(
-			"godot_workers_call_fetch",
-			"number",
-			["string", "string", "string"],
-			[effectiveMethod, request.url, body]
-		);
+		const ptr = typeof mod._godot_workers_call_fetch_ex === "function"
+			? mod.ccall(
+				"godot_workers_call_fetch_ex",
+				"number",
+				["string", "string", "string", "string"],
+				[effectiveMethod, request.url, body, JSON.stringify(reqHeaders)]
+			)
+			: mod.ccall(
+				"godot_workers_call_fetch",
+				"number",
+				["string", "string", "string"],
+				[effectiveMethod, request.url, body]
+			);
 		const jsonStr = mod.UTF8ToString(ptr);
 		mod._godot_workers_free_str(ptr);
+		drainHttpHostCalls(mod, env, ctx);
 
 		const result = JSON.parse(jsonStr);
 		const rawHeaders = result.headers ?? {};
@@ -274,7 +327,7 @@ export function defineGodotWorker(config) {
 			const url = new URL(request.url);
 
 			if (httpRouter && httpScript) {
-				const routedRes = await invokeGdscriptFetch(request, env, url);
+				const routedRes = await invokeGdscriptFetch(request, env, ctx, url);
 				if (routedRes) {
 					return routedRes;
 				}
@@ -311,7 +364,7 @@ export function defineGodotWorker(config) {
 			}
 
 			if (!httpRouter) {
-				const gdRes = await invokeGdscriptFetch(request, env, url);
+				const gdRes = await invokeGdscriptFetch(request, env, ctx, url);
 				if (gdRes) {
 					return gdRes;
 				}

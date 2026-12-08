@@ -190,3 +190,74 @@ test("defineGodotWorker httpRouter executes direct responses and actor/asset/nex
 	const spaRes = await worker.fetch(new Request("https://example.com/dashboard/overview"), mockEnv, {});
 	assert.equal(await spaRes.text(), "asset:/index.html");
 });
+
+test("defineGodotWorker uses godot_workers_call_fetch_ex with headers and drains async host calls", async () => {
+	const strings = new Map();
+	let nextPtr = 100;
+	const allocStr = (s) => {
+		const ptr = nextPtr++;
+		strings.set(ptr, s);
+		return ptr;
+	};
+
+	const seenHeaders = [];
+	const resolvedCalls = [];
+	const outgoing = [];
+	const kvWrites = [];
+
+	const mod = {
+		_godot_workers_init: () => 0,
+		_godot_workers_reseed_rng: () => {},
+		_godot_workers_call_fetch_ex: () => 0,
+		_godot_workers_free_str: (ptr) => strings.delete(ptr),
+		_godot_workers_poll_host_call: () => (outgoing.length > 0 ? allocStr(outgoing.shift()) : 0),
+		UTF8ToString: (ptr) => strings.get(ptr) || "",
+		ccall(name, _ret, _argTypes, args) {
+			if (name === "godot_workers_load_gdscript") return 0;
+			if (name === "godot_workers_call_fetch_ex") {
+				const [_method, _url, _body, headersJson] = args;
+				seenHeaders.push(JSON.parse(headersJson));
+				outgoing.push(JSON.stringify({ id: 7, op: "kv.put", args: { binding: "AUDIT_KV", key: "last", value: "ok" } }));
+				return allocStr(JSON.stringify({ status: 200, headers: {}, body: "logged" }));
+			}
+			if (name === "godot_workers_resolve_host_call") {
+				resolvedCalls.push({ id: args[0], ok: args[1], payload: args[2] });
+				return 0;
+			}
+			return 0;
+		},
+	};
+
+	const { worker, ready } = defineGodotWorker({
+		wasmModule: {},
+		createGodotWorkers: async () => mod,
+		httpScript: "# mock",
+		httpRouter: true,
+	});
+	await ready;
+
+	const pending = [];
+	const mockCtx = { waitUntil: (p) => pending.push(p) };
+	const mockEnv = {
+		AUDIT_KV: {
+			async put(k, v) {
+				kvWrites.push([k, v]);
+			},
+		},
+	};
+
+	const res = await worker.fetch(
+		new Request("https://example.com/audit", { headers: { "X-Client": "godot", Accept: "application/json" } }),
+		mockEnv,
+		mockCtx
+	);
+	await Promise.all(pending);
+
+	assert.equal(await res.text(), "logged");
+	assert.equal(seenHeaders[0]["x-client"], "godot");
+	assert.equal(seenHeaders[0]["accept"], "application/json");
+	assert.deepEqual(kvWrites, [["last", "ok"]]);
+	assert.equal(resolvedCalls.length, 1);
+	assert.equal(resolvedCalls[0].id, 7);
+	assert.equal(resolvedCalls[0].ok, 1);
+});
