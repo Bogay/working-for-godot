@@ -131,7 +131,18 @@ String OS_Workers::get_user_data_dir(const String &p_user_dir) const {
 Error OS_Workers::get_entropy(uint8_t *r_buffer, int p_bytes) {
 	EM_ASM({
 		const buf = HEAPU8.subarray($0, $0 + $1);
-		crypto.getRandomValues(buf);
+		try {
+			crypto.getRandomValues(buf);
+		} catch (_) {
+			// Cloudflare Workers disallows crypto.getRandomValues() in global scope during startup.
+			// Fall back to a deterministic PRNG so global pre-initialization succeeds cleanly.
+			let s = (Module._wfgStartupRngState || 0x12345678) >>> 0;
+			for (let i = 0; i < buf.length; i++) {
+				s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+				buf[i] = s & 0xff;
+			}
+			Module._wfgStartupRngState = s;
+		}
 	}, r_buffer, p_bytes);
 	return OK;
 }

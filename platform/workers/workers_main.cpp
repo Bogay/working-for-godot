@@ -199,9 +199,25 @@ public:
 	}
 };
 
+struct ActorContext {
+	int32_t id = 0;
+	Node *container = nullptr;
+	Node *main_node = nullptr;
+	NodePath root_path;
+	Ref<MultiplayerAPI> multiplayer;
+	Ref<WorkersMultiplayerPeer> mp_peer;
+	Vector<String> outgoing_host_calls;
+};
+
 static int32_t next_host_call_id = 1;
 static HashMap<int32_t, Ref<CFPromise>> pending_host_promises;
+static HashMap<int32_t, int32_t> pending_host_promise_actor;
 static Vector<String> outgoing_host_calls;
+
+static int32_t next_actor_id = 1;
+static int32_t current_actor_id = 0;
+static HashMap<int32_t, ActorContext> actors;
+static HashMap<String, Ref<Script>> compiled_script_cache;
 
 static Ref<CFPromise> queue_async_host_call(const String &p_op, const Dictionary &p_args) {
 	Ref<CFPromise> promise;
@@ -209,12 +225,18 @@ static Ref<CFPromise> queue_async_host_call(const String &p_op, const Dictionary
 
 	int32_t call_id = next_host_call_id++;
 	pending_host_promises[call_id] = promise;
+	pending_host_promise_actor[call_id] = current_actor_id;
 
 	Dictionary payload;
 	payload["id"] = call_id;
 	payload["op"] = p_op;
 	payload["args"] = p_args;
-	outgoing_host_calls.push_back(JSON::stringify(payload));
+	String serialized = JSON::stringify(payload);
+	if (current_actor_id > 0 && actors.has(current_actor_id)) {
+		actors[current_actor_id].outgoing_host_calls.push_back(serialized);
+	} else {
+		outgoing_host_calls.push_back(serialized);
+	}
 	return promise;
 }
 
@@ -647,7 +669,53 @@ EMSCRIPTEN_KEEPALIVE int godot_workers_mount_file(const char *p_path, const uint
 	}
 
 	FileAccessMemory::register_file(String::utf8(p_path), data);
+	compiled_script_cache.erase(String::utf8(p_path));
 	return 0;
+}
+
+static Error load_or_get_cached_script(const String &p_res_path, Ref<Script> &r_script) {
+	if (compiled_script_cache.has(p_res_path)) {
+		r_script = compiled_script_cache[p_res_path];
+		return OK;
+	}
+	Error err = OK;
+	Ref<Script> script;
+	if (p_res_path.ends_with(".gd")) {
+		String src = FileAccess::get_file_as_string(p_res_path, &err);
+		if (err != OK) {
+			return err;
+		}
+		Ref<GDScript> gdscript;
+		gdscript.instantiate();
+		gdscript->set_path(p_res_path);
+		gdscript->set_source_code(src);
+		err = gdscript->reload();
+		if (err != OK) {
+			return err;
+		}
+		script = gdscript;
+	} else {
+		Ref<Resource> res = ResourceLoader::load(p_res_path, "", ResourceLoader::CACHE_MODE_REUSE, &err);
+		if (err != OK) {
+			return err;
+		}
+		script = res;
+	}
+	if (script.is_null() || !script->can_instantiate()) {
+		return ERR_CANT_CREATE;
+	}
+	compiled_script_cache[p_res_path] = script;
+	r_script = script;
+	return OK;
+}
+
+EMSCRIPTEN_KEEPALIVE int godot_workers_precompile_script(const char *p_res_path) {
+	if (!initialized || !p_res_path) {
+		return -1;
+	}
+	Ref<Script> script;
+	Error err = load_or_get_cached_script(String::utf8(p_res_path), script);
+	return err == OK ? 0 : static_cast<int>(err);
 }
 
 EMSCRIPTEN_KEEPALIVE int godot_workers_load_node_script(const char *p_res_path, const char *p_node_name) {
@@ -665,24 +733,9 @@ EMSCRIPTEN_KEEPALIVE int godot_workers_load_node_script(const char *p_res_path, 
 		return -3;
 	}
 
-	Error err = OK;
 	Ref<Script> script;
-	if (res_path.ends_with(".gd")) {
-		String src = FileAccess::get_file_as_string(res_path, &err);
-		if (err != OK) {
-			return static_cast<int>(err);
-		}
-		Ref<GDScript> gdscript;
-		gdscript.instantiate();
-		gdscript->set_path(res_path);
-		gdscript->set_source_code(src);
-		err = gdscript->reload();
-		script = gdscript;
-	} else {
-		Ref<Resource> res = ResourceLoader::load(res_path, "", ResourceLoader::CACHE_MODE_REUSE, &err);
-		script = res;
-	}
-	if (err != OK || script.is_null() || !script->can_instantiate()) {
+	Error err = load_or_get_cached_script(res_path, script);
+	if (err != OK || script.is_null()) {
 		return err != OK ? static_cast<int>(err) : -4;
 	}
 
@@ -815,6 +868,11 @@ EMSCRIPTEN_KEEPALIVE int godot_workers_resolve_host_call(int32_t p_id, int32_t p
 		return -1;
 	}
 	Ref<CFPromise> promise = pending_host_promises[p_id];
+	int32_t prev_actor = current_actor_id;
+	if (pending_host_promise_actor.has(p_id)) {
+		current_actor_id = pending_host_promise_actor[p_id];
+		pending_host_promise_actor.erase(p_id);
+	}
 	pending_host_promises.erase(p_id);
 
 	String json_str = p_json ? String::utf8(p_json) : String("null");
@@ -824,7 +882,207 @@ EMSCRIPTEN_KEEPALIVE int godot_workers_resolve_host_call(int32_t p_id, int32_t p
 	} else {
 		promise->_resolve(false, Variant(), json_str);
 	}
+	current_actor_id = prev_actor;
 	return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Actor C ABI (shared pre-warmed WASM isolate hosting multiple DOs)
+// ---------------------------------------------------------------------------
+
+EMSCRIPTEN_KEEPALIVE int32_t godot_workers_actor_create(const char *p_res_path, const char *p_node_name) {
+	if (!initialized || !scene_tree || !p_res_path || !p_node_name) {
+		return -1;
+	}
+	Window *root = scene_tree->get_root();
+	if (!root) {
+		return -2;
+	}
+
+	Ref<Script> script;
+	Error err = load_or_get_cached_script(String::utf8(p_res_path), script);
+	if (err != OK || script.is_null()) {
+		return err != OK ? -static_cast<int32_t>(err) - 100 : -4;
+	}
+
+	StringName base_type = script->get_instance_base_type();
+	Object *obj = ClassDB::instantiate(base_type);
+	Node *main_node = Object::cast_to<Node>(obj);
+	if (!main_node) {
+		if (obj) {
+			memdelete(obj);
+		}
+		return -5;
+	}
+
+	int32_t actor_id = next_actor_id++;
+	Node *container = memnew(Node);
+	container->set_name(vformat("__wfg_actor_%d", actor_id));
+	container->set_process_mode(Node::PROCESS_MODE_INHERIT);
+	root->add_child(container);
+
+	NodePath actor_root_path = container->get_path();
+	Ref<MultiplayerAPI> mp = MultiplayerAPI::create_default_interface();
+	Ref<WorkersMultiplayerPeer> peer;
+	peer.instantiate();
+	peer->start_server();
+	mp->set_multiplayer_peer(peer);
+	scene_tree->set_multiplayer(mp, actor_root_path);
+
+	ActorContext ctx;
+	ctx.id = actor_id;
+	ctx.container = container;
+	ctx.main_node = main_node;
+	ctx.root_path = actor_root_path;
+	ctx.multiplayer = mp;
+	ctx.mp_peer = peer;
+	actors[actor_id] = ctx;
+
+	int32_t prev_actor = current_actor_id;
+	current_actor_id = actor_id;
+	main_node->set_name(String::utf8(p_node_name));
+	main_node->set_script(script);
+	container->add_child(main_node);
+	current_actor_id = prev_actor;
+
+	return actor_id;
+}
+
+EMSCRIPTEN_KEEPALIVE int godot_workers_actor_destroy(int32_t p_actor_id) {
+	if (!actors.has(p_actor_id)) {
+		return -1;
+	}
+	ActorContext ctx = actors[p_actor_id];
+	actors.erase(p_actor_id);
+
+	if (scene_tree && !ctx.root_path.is_empty()) {
+		scene_tree->set_multiplayer(Ref<MultiplayerAPI>(), ctx.root_path);
+	}
+	if (ctx.container) {
+		if (ctx.container->get_parent()) {
+			ctx.container->get_parent()->remove_child(ctx.container);
+		}
+		memdelete(ctx.container);
+	}
+	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int godot_workers_actor_peer_connect(int32_t p_actor_id, int32_t p_peer_id) {
+	if (!actors.has(p_actor_id) || actors[p_actor_id].mp_peer.is_null()) {
+		return -1;
+	}
+	actors[p_actor_id].mp_peer->push_peer_connect(p_peer_id);
+	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int godot_workers_actor_peer_disconnect(int32_t p_actor_id, int32_t p_peer_id) {
+	if (!actors.has(p_actor_id) || actors[p_actor_id].mp_peer.is_null()) {
+		return -1;
+	}
+	actors[p_actor_id].mp_peer->push_peer_disconnect(p_peer_id);
+	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int godot_workers_actor_peer_packet(int32_t p_actor_id, int32_t p_peer_id, const uint8_t *p_data, int32_t p_len) {
+	if (!actors.has(p_actor_id) || actors[p_actor_id].mp_peer.is_null() || p_len < 0 || (p_len > 0 && !p_data)) {
+		return -1;
+	}
+	actors[p_actor_id].mp_peer->push_packet(p_peer_id, p_data, p_len);
+	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int godot_workers_actor_step(int32_t p_actor_id, double p_delta) {
+	if (!initialized || !scene_tree || !actors.has(p_actor_id)) {
+		return -1;
+	}
+
+	// Pause sibling actors so only this actor's subtree processes during this step.
+	for (KeyValue<int32_t, ActorContext> &E : actors) {
+		if (E.value.container) {
+			E.value.container->set_process_mode(
+					E.key == p_actor_id ? Node::PROCESS_MODE_INHERIT : Node::PROCESS_MODE_DISABLED);
+		}
+	}
+
+	int32_t prev_actor = current_actor_id;
+	current_actor_id = p_actor_id;
+	GDExtensionManager::get_singleton()->frame();
+	bool quit = scene_tree->process(p_delta);
+	current_actor_id = prev_actor;
+
+	for (KeyValue<int32_t, ActorContext> &E : actors) {
+		if (E.value.container) {
+			E.value.container->set_process_mode(Node::PROCESS_MODE_INHERIT);
+		}
+	}
+
+	return quit ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int godot_workers_actor_pop_event(int32_t p_actor_id, int32_t *r_kind, int32_t *r_peer_id, uint32_t *r_ptr, int32_t *r_len) {
+	if (!actors.has(p_actor_id) || actors[p_actor_id].mp_peer.is_null() || !r_kind || !r_peer_id || !r_ptr || !r_len) {
+		return 0;
+	}
+	int32_t kind = 0;
+	int32_t peer_id = 0;
+	const uint8_t *ptr = nullptr;
+	int32_t len = 0;
+	if (!actors[p_actor_id].mp_peer->pop_outgoing_event(kind, peer_id, ptr, len)) {
+		return 0;
+	}
+	*r_kind = kind;
+	*r_peer_id = peer_id;
+	*r_ptr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr));
+	*r_len = len;
+	return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE char *godot_workers_actor_call_node(int32_t p_actor_id, const char *p_node_path, const char *p_method, const char *p_arg_json) {
+	if (!initialized || !scene_tree || !actors.has(p_actor_id) || !p_node_path || !p_method) {
+		return alloc_c_str("null");
+	}
+	Node *container = actors[p_actor_id].container;
+	if (!container) {
+		return alloc_c_str("null");
+	}
+	Node *node = container->get_node_or_null(NodePath(String::utf8(p_node_path)));
+	if (!node) {
+		return alloc_c_str("null");
+	}
+
+	int32_t prev_actor = current_actor_id;
+	current_actor_id = p_actor_id;
+	Callable::CallError ce;
+	Variant ret;
+	if (p_arg_json && p_arg_json[0] != '\0') {
+		Variant arg = String::utf8(p_arg_json);
+		const Variant *args[1] = { &arg };
+		ret = node->callp(StringName(String::utf8(p_method)), args, 1, ce);
+	} else {
+		ret = node->callp(StringName(String::utf8(p_method)), nullptr, 0, ce);
+	}
+	current_actor_id = prev_actor;
+
+	if (ce.error != Callable::CallError::CALL_OK) {
+		print_error(vformat("actor[%d] call_node %s.%s callp error: %d (arg=%d, expected=%d)",
+				p_actor_id, String::utf8(p_node_path), String::utf8(p_method), (int)ce.error, ce.argument, ce.expected));
+		return alloc_c_str("null");
+	}
+
+	return alloc_c_str(ret.get_type() == Variant::STRING ? String(ret) : JSON::stringify(ret));
+}
+
+EMSCRIPTEN_KEEPALIVE char *godot_workers_actor_pop_host_call(int32_t p_actor_id) {
+	if (!actors.has(p_actor_id)) {
+		return nullptr;
+	}
+	Vector<String> &queue = actors[p_actor_id].outgoing_host_calls;
+	if (queue.is_empty()) {
+		return nullptr;
+	}
+	String next = queue[0];
+	queue.remove_at(0);
+	return alloc_c_str(next);
 }
 
 } // extern "C"
