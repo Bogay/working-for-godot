@@ -40,9 +40,12 @@ build-linker-kit jobs="8":
     cd "{{godot_src}}" && TMPDIR="{{em_tmp}}" EM_CACHE="{{em_cache}}" \
         scons platform=workers -j{{jobs}} linker-kit
 
-# Sync runtime/src/*.js into cli's embedded runtime directory
+# Sync runtime/src/*.js and runtime/gdscript/*.gd into cli's embedded directories
 sync-runtime:
     cp runtime/src/index.js runtime/src/worker.js runtime/src/durable_object.js runtime/src/host_bridge.js runtime/src/auth.js cli/addons/workers_cli/runtime/
+    mkdir -p cli/addons/workers_cli/gdscript/router cli/addons/workers_cli/gdscript/adapters
+    cp runtime/gdscript/router/*.gd cli/addons/workers_cli/gdscript/router/
+    cp runtime/gdscript/adapters/workers_adapter.gd cli/addons/workers_cli/gdscript/adapters/
 
 # Run runtime unit tests
 test-runtime:

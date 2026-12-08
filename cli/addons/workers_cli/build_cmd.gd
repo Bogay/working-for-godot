@@ -9,6 +9,36 @@ const EMBEDDED_RUNTIME_FILES := [
 	"host_bridge.js",
 	"auth.js",
 ]
+const EMBEDDED_ROUTER_DIR := "res://addons/workers_cli/gdscript"
+const EMBEDDED_ROUTER_FILES := [
+	"router/route_match.gd",
+	"router/route_location.gd",
+	"router/http_request.gd",
+	"router/http_response.gd",
+	"router/route_context.gd",
+	"router/app_router.gd",
+	"adapters/workers_adapter.gd",
+]
+
+
+static func _emit_embedded_router(out_dir: String) -> Dictionary:
+	var wfg_out_dir := out_dir.path_join("wfg")
+	var emitted: Array = []
+	for rel in EMBEDDED_ROUTER_FILES:
+		var src_res := EMBEDDED_ROUTER_DIR.path_join(rel)
+		if not FileAccess.file_exists(src_res):
+			return {"ok": false, "error": "Embedded router file missing: %s" % src_res}
+		var dst := wfg_out_dir.path_join(rel)
+		var mk_err := WorkersPathUtil.ensure_dir(dst.get_base_dir())
+		if mk_err != OK:
+			return {"ok": false, "error": "Failed to create router dir %s (err=%d)" % [dst.get_base_dir(), mk_err]}
+		var f := FileAccess.open(dst, FileAccess.WRITE)
+		if f == null:
+			return {"ok": false, "error": "Failed to write %s (err=%d)" % [dst, FileAccess.get_open_error()]}
+		f.store_string(FileAccess.get_file_as_string(src_res))
+		f.close()
+		emitted.append({"resPath": "res://wfg/%s" % rel, "absPath": dst})
+	return {"ok": true, "files": emitted}
 
 
 static func _emit_embedded_runtime(out_dir: String) -> Dictionary:
@@ -109,6 +139,25 @@ static func generate_worker_entry(config_path: String, out_path_override: String
 
 	var top_script_lines: PackedStringArray = []
 	var top_scripts_map: Variant = cfg.get("scripts", null)
+	var explicit_res_paths: Dictionary = {}
+	if top_scripts_map is Dictionary:
+		for res_path_key in top_scripts_map.keys():
+			explicit_res_paths[str(res_path_key)] = true
+
+	if bool(cfg.get("httpRouter", false)):
+		var router_emit := _emit_embedded_router(out_dir)
+		if not bool(router_emit.get("ok", false)):
+			return router_emit
+		for item in router_emit["files"]:
+			var rpath := str(item["resPath"])
+			if explicit_res_paths.has(rpath):
+				continue
+			var abs_p := str(item["absPath"])
+			var var_name := "_gdScript%d" % import_by_abs.size()
+			import_by_abs[abs_p] = var_name
+			imports.append("import %s from %s;" % [var_name, JSON.stringify(WorkersPathUtil.to_posix_import(out_dir, abs_p))])
+			top_script_lines.append("\t\t%s: %s," % [JSON.stringify(rpath), var_name])
+
 	if top_scripts_map is Dictionary:
 		for res_path_key in top_scripts_map.keys():
 			var res_path := str(res_path_key)

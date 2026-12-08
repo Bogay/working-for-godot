@@ -6,13 +6,6 @@
   "httpScript": "./src/worker.gd",
   "httpRouter": true,
   "scripts": {
-    "res://wfg/router/route_match.gd": "../../runtime/gdscript/router/route_match.gd",
-    "res://wfg/router/route_location.gd": "../../runtime/gdscript/router/route_location.gd",
-    "res://wfg/router/http_request.gd": "../../runtime/gdscript/router/http_request.gd",
-    "res://wfg/router/http_response.gd": "../../runtime/gdscript/router/http_response.gd",
-    "res://wfg/router/route_context.gd": "../../runtime/gdscript/router/route_context.gd",
-    "res://wfg/router/app_router.gd": "../../runtime/gdscript/router/app_router.gd",
-    "res://wfg/adapters/workers_adapter.gd": "../../runtime/gdscript/adapters/workers_adapter.gd",
     "res://app.gd": "./src/app.gd"
   },
   "auth": {
