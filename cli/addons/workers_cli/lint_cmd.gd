@@ -2,7 +2,7 @@ class_name WorkersLintCmd
 extends RefCounted
 
 # Shared-isolate safety rules for server-side GDScript running in Cloudflare Workers.
-# Each rule can be configured to "error", "warning", or "off" via godot.worker.json ("lint.rules")
+# Each rule can be configured to "error", "warning", or "off" via wfg.json ("lint.rules")
 # or suppressed inline with `# wfg-lint-disable-line [rule-id]` / `# wfg-lint-disable-next-line [rule-id]`.
 const DEFAULT_RULES := {
 	"no-static-var": "error",

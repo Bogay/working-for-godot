@@ -278,7 +278,7 @@ static func generate_types(opts: Dictionary) -> Dictionary:
 
 	var host_call_types: Dictionary = {}
 	var config_arg: String = str(opts.get("config", ""))
-	var config_path := WorkersPathUtil.resolve_path(cwd, config_arg if not config_arg.is_empty() else "godot.worker.json")
+	var config_path := WorkersPathUtil.resolve_path(cwd, config_arg if not config_arg.is_empty() else "wfg.json")
 	if FileAccess.file_exists(config_path):
 		var cfg_parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(config_path))
 		if cfg_parsed is Dictionary and cfg_parsed.get("hostCallTypes", null) is Dictionary:

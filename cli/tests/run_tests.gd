@@ -51,7 +51,7 @@ func _test_build_cmd() -> void:
 	var tmp_dir := project_root.path_join(".tmp_cli_test_%d" % OS.get_process_id())
 	WorkersPathUtil.ensure_dir(tmp_dir)
 
-	var cfg_path := tmp_dir.path_join("godot.worker.json")
+	var cfg_path := tmp_dir.path_join("wfg.json")
 	var cfg := {
 		"runtime": "../runtime/src/index.js",
 		"wasm": "./dist/godot_workers.wasm",
@@ -198,7 +198,7 @@ func _test_build_cmd_lint_integration() -> void:
 	f_gd.store_string("extends Node\nstatic var shared := 0\n")
 	f_gd.close()
 
-	var cfg_path := tmp_dir.path_join("godot.worker.json")
+	var cfg_path := tmp_dir.path_join("wfg.json")
 	var cfg := {
 		"runtime": "../runtime/src/index.js",
 		"wasm": "./dist/godot_workers.wasm",
@@ -231,7 +231,7 @@ func _test_build_cmd_embedded_runtime() -> void:
 	var tmp_dir := project_root.path_join(".tmp_cli_embed_test_%d" % OS.get_process_id())
 	WorkersPathUtil.ensure_dir(tmp_dir)
 
-	var cfg_path := tmp_dir.path_join("godot.worker.json")
+	var cfg_path := tmp_dir.path_join("wfg.json")
 	var cfg := {
 		"wasm": "./dist/godot_workers.wasm",
 		"wasmGlue": "./dist/godot_workers.js",

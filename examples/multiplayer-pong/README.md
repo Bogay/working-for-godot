@@ -13,7 +13,7 @@ Game design, field dimensions (`640x400`), paddle speed (`150`), ball speed (`10
 | **Transport** | `ENetMultiplayerPeer` (UDP) | `WebSocketMultiplayerPeer` → Durable Object `WorkersMultiplayerPeer` |
 | **Topology** | Listen server (host `id = 1` is also Left Player) | Dedicated server (`id = 1` is the DO; first two peers get `left` and `right`, extra peers spectate) |
 | **Collision** | `Area2D` (`area_entered` signal) + `.tscn` sprites | Pure-math AABB collision in headless `src/pong_server.gd` (compatible with default physics-off `godot_workers.wasm`) |
-| **Worker Entry** | N/A | Zero hand-written JS — generated from `godot.worker.json` via `wfg build` |
+| **Worker Entry** | N/A | Zero hand-written JS — generated from `wfg.json` via `wfg build` |
 
 ## Running Locally
 
@@ -22,7 +22,7 @@ Game design, field dimensions (`640x400`), paddle speed (`150`), ball speed (`10
 
 ```bash
 # From the repository root:
-just wfg build --config examples/multiplayer-pong/godot.worker.json
+just wfg build --config examples/multiplayer-pong/wfg.json
 ```
 
 3. Start the local Durable Object server:

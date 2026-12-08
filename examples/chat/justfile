@@ -2,7 +2,7 @@ default:
     @just --list
 
 build:
-    just -f ../../justfile wfg build --cwd "{{justfile_directory()}}" --config godot.worker.json
+    just -f ../../justfile wfg build --cwd "{{justfile_directory()}}" --config wfg.json
 
 build-client:
     just -f ../../justfile wfg build-client --cwd "{{justfile_directory()}}" --project client --out public --title "Workers Chat — Godot 4 + Cloudflare Durable Objects"

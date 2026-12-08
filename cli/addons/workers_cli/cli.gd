@@ -49,7 +49,7 @@ static func collect_cli_args() -> PackedStringArray:
 	if not user_args.is_empty():
 		return user_args
 	# When exported as a standalone headless executable, users pass subcommands directly
-	# without `--` (e.g. `./wfg build --config godot.worker.json`).
+	# without `--` (e.g. `./wfg build --config wfg.json`).
 	var raw := OS.get_cmdline_args()
 	var filtered: PackedStringArray = []
 	var skip_next := false
@@ -75,7 +75,7 @@ Usage:
   wfg <command> [options]
 
 Commands:
-  build         Generate Cloudflare Workers entry module (build/index.js) from godot.worker.json
+  build         Generate Cloudflare Workers entry module (build/index.js) from wfg.json
   build-client  Export Godot Web client and chunk index.wasm for Cloudflare Static Assets
   lint          Lint server GDScript files for shared-isolate safety issues
   types         Generate typed GDScript bindings (cf_bindings.gd) from wrangler.jsonc
@@ -87,7 +87,7 @@ Run `wfg <command> --help` for command-specific options.""" % VERSION)
 
 
 static func _run_build(args: PackedStringArray) -> int:
-	var config_path := "godot.worker.json"
+	var config_path := "wfg.json"
 	var out_path := ""
 	var cwd := WorkersPathUtil.get_cwd()
 	var build_opts := {
@@ -102,7 +102,7 @@ static func _run_build(args: PackedStringArray) -> int:
 			print("""Usage: wfg build [options]
 
 Options:
-  --config <path>   Path to godot.worker.json (default: godot.worker.json)
+  --config <path>   Path to wfg.json (default: wfg.json)
   --out <path>      Override output file path (default: build/index.js)
   --cwd <dir>       Working directory for resolving relative paths
   --no-lint         Skip GDScript shared-isolate linter during build
@@ -146,7 +146,7 @@ Options:
 
 
 static func _run_lint(args: PackedStringArray) -> int:
-	var config_path := "godot.worker.json"
+	var config_path := "wfg.json"
 	var config_explicit := false
 	var cwd := WorkersPathUtil.get_cwd()
 	var strict := false
@@ -159,7 +159,7 @@ static func _run_lint(args: PackedStringArray) -> int:
 			print("""Usage: wfg lint [options] [file.gd ...]
 
 Options:
-  --config <path>   Lint scripts declared in godot.worker.json (default: godot.worker.json)
+  --config <path>   Lint scripts declared in wfg.json (default: wfg.json)
   --cwd <dir>       Working directory for resolving relative paths
   --strict          Treat linter warnings as errors
 
@@ -233,7 +233,7 @@ static func _run_types(args: PackedStringArray) -> int:
 
 Options:
   --wrangler <path>     Path to wrangler.jsonc / wrangler.json (default: auto-detect)
-  --config <path>       Optional godot.worker.json for custom hostCallTypes
+  --config <path>       Optional wfg.json for custom hostCallTypes
   --out <path>          Output GDScript file path (default: src/cf_bindings.gd)
   --class-name <name>   Generated GDScript class_name (default: CFBindings)
   --cwd <dir>           Working directory for resolving relative paths""")

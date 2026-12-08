@@ -19,8 +19,8 @@ wfg *args:
     XDG_DATA_HOME="{{xdg_base}}-data" XDG_CONFIG_HOME="{{xdg_base}}-cfg" XDG_CACHE_HOME="{{xdg_base}}-cache" \
         "{{godot}}" --headless --path "{{justfile_directory()}}/cli" -- {{args}}
 
-# Generate Worker entry module from godot.worker.json
-build-worker config="godot.worker.json" *args:
+# Generate Worker entry module from wfg.json
+build-worker config="wfg.json" *args:
     @just wfg build --config "{{config}}" {{args}}
 
 # Link static GDExtension archive(s) against the prebuilt .a linker kit

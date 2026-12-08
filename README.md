@@ -23,7 +23,7 @@ Run **GDScript** and Godot **`@rpc`** on **Cloudflare Workers & Durable Objects*
 | [`runtime/`](./runtime/) | Reusable Cloudflare Workers JS runtime (`defineGodotWorker`, multi-DO orchestration, hibernation, auth presets, host bridges, and Worker/DO lifecycle hooks). |
 | [`cli/`](./cli/) | Pure GDScript CLI (`wfg build`, `wfg lint`, `wfg types`, `wfg link`) for zero-JS Worker codegen, shared-isolate linting, typed bindings, and static GDExtension linking. |
 | [`examples/edge-arena/`](./examples/edge-arena/) | **Edge Arena** — 20 Hz server-authoritative multiplayer `@rpc` arena + live spectator UI + bots + chunked Web client loader. |
-| [`examples/multiplayer-pong/`](./examples/multiplayer-pong/) | **Multiplayer Pong** — Zero-JS Dedicated Server port of Godot's official `networking/multiplayer_pong` demo (`wfg build` + `godot.worker.json`). |
+| [`examples/multiplayer-pong/`](./examples/multiplayer-pong/) | **Multiplayer Pong** — Zero-JS Dedicated Server port of Godot's official `networking/multiplayer_pong` demo (`wfg build` + `wfg.json`). |
 | [`examples/chat/`](./examples/chat/) | **Workers Chat** — Event-driven (`tickMs: 0`) chat rooms with edge HS256 JWT auth, shared `DataClass` models, and DO storage persistence. |
 
 ## Building the Engine WASM
@@ -52,8 +52,8 @@ Use the CLI (`wfg`):
 
 ```bash
 just wfg help
-just wfg build --config godot.worker.json
-just wfg lint --config godot.worker.json
+just wfg build --config wfg.json
+just wfg lint --config wfg.json
 just wfg types --wrangler wrangler.jsonc
 just wfg link --kit /path/to/linker-kit --ext gdext_rust_init=libmy_ext.a
 ```

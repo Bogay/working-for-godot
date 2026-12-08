@@ -40,7 +40,7 @@ static func _render_auth_expr(auth_cfg: Variant) -> Dictionary:
 			return {"ok": true, "expr": "authPresets.none()"}
 		if auth_cfg == "jwt":
 			return {"ok": true, "expr": "authPresets.jwt({})"}
-		return {"ok": false, "error": "Unsupported auth preset in godot.worker.json: %s" % JSON.stringify(auth_cfg)}
+		return {"ok": false, "error": "Unsupported auth preset in wfg.json: %s" % JSON.stringify(auth_cfg)}
 	if auth_cfg is Dictionary:
 		var preset := str(auth_cfg.get("preset", "none"))
 		if preset == "none":
@@ -49,8 +49,8 @@ static func _render_auth_expr(auth_cfg: Variant) -> Dictionary:
 			var opts: Dictionary = auth_cfg.duplicate(true)
 			opts.erase("preset")
 			return {"ok": true, "expr": "authPresets.jwt(%s)" % JSON.stringify(opts)}
-		return {"ok": false, "error": "Unsupported auth preset in godot.worker.json: %s" % JSON.stringify(auth_cfg)}
-	return {"ok": false, "error": "Unsupported auth preset in godot.worker.json: %s" % JSON.stringify(auth_cfg)}
+		return {"ok": false, "error": "Unsupported auth preset in wfg.json: %s" % JSON.stringify(auth_cfg)}
+	return {"ok": false, "error": "Unsupported auth preset in wfg.json: %s" % JSON.stringify(auth_cfg)}
 
 
 static func generate_worker_entry(config_path: String, out_path_override: String = "", cwd: String = "", opts: Dictionary = {}) -> Dictionary:
