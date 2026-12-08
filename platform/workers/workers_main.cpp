@@ -23,6 +23,7 @@
 #include "core/io/file_access_pack.h"
 #include "core/io/json.h"
 #include "core/io/resource_loader.h"
+#include "core/math/math_funcs.h"
 #include "core/object/class_db.h"
 #include "core/object/message_queue.h"
 #include "core/object/ref_counted.h"
@@ -330,6 +331,7 @@ protected:
 		ClassDB::bind_static_method("CFEnv", D_METHOD("do_fetch", "binding", "name", "path", "method", "body"), &CFEnv::do_fetch, DEFVAL(String("GET")), DEFVAL(String()));
 		ClassDB::bind_static_method("CFEnv", D_METHOD("fetch", "url", "method", "body", "headers"), &CFEnv::fetch, DEFVAL(String("GET")), DEFVAL(String()), DEFVAL(Dictionary()));
 		ClassDB::bind_static_method("CFEnv", D_METHOD("call_async", "op", "args"), &CFEnv::call_async, DEFVAL(Dictionary()));
+		ClassDB::bind_static_method("CFEnv", D_METHOD("call_sync", "op", "args"), &CFEnv::call_sync, DEFVAL(Dictionary()));
 	}
 
 public:
@@ -410,6 +412,15 @@ public:
 
 	static Ref<CFPromise> call_async(const String &p_op, const Dictionary &p_args = Dictionary()) {
 		return queue_async_host_call(p_op, p_args);
+	}
+
+	static Variant call_sync(const String &p_op, const Dictionary &p_args = Dictionary()) {
+		Dictionary res = invoke_sync_host_call(p_op, p_args);
+		if (!bool(res.get("ok", false))) {
+			print_error(vformat("CFEnv.call_sync(%s) error: %s", p_op, String(res.get("error", "unknown"))));
+			return Variant();
+		}
+		return res.get("value", Variant());
 	}
 };
 
@@ -588,6 +599,14 @@ EMSCRIPTEN_KEEPALIVE int godot_workers_init() {
 	GDExtensionManager::get_singleton()->startup();
 
 	initialized = true;
+	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int godot_workers_reseed_rng() {
+	if (!initialized) {
+		return -1;
+	}
+	Math::randomize();
 	return 0;
 }
 

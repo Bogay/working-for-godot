@@ -163,6 +163,7 @@ def configure(env: "SConsEnvironment"):
 
     env["EXPORTED_FUNCTIONS"] = [
         "_godot_workers_init",
+        "_godot_workers_reseed_rng",
         "_godot_workers_load_gdscript",
         "_godot_workers_call_fetch",
         "_godot_workers_free_str",
