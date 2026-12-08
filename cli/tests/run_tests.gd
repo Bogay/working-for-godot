@@ -26,7 +26,10 @@ func _initialize() -> void:
 
 func _run_all() -> void:
 	_test_path_util()
+	_test_lint_cmd()
+	_test_types_cmd()
 	_test_build_cmd()
+	_test_build_cmd_lint_integration()
 	_test_build_cmd_embedded_runtime()
 	_test_embedded_runtime_in_sync()
 	_test_link_cmd_helpers()
@@ -90,6 +93,128 @@ func _test_build_cmd() -> void:
 	_assert_true(code.contains("tickMs: 16,"), "renders integer tickMs")
 	_assert_true(FileAccess.file_exists(tmp_dir.path_join("build/index.js")), "writes build/index.js")
 	_assert_true(not bool(res.get("emittedRuntime", true)), "explicit runtime should not emit embedded runtime")
+
+	WorkersPathUtil.remove_dir_recursive(tmp_dir)
+
+
+func _test_lint_cmd() -> void:
+	var clean_src := """extends Node
+const MAX_PLAYERS := 8
+var players: Dictionary = {}
+
+func _ready() -> void:
+	# static var in comment should be ignored
+	var msg := "static var x = 1; get_tree().root; add_to_group('a')"
+	var rows := CFStorage.sql("SELECT 1", [])
+	print(msg, rows)
+"""
+	var clean_res := WorkersLintCmd.lint_source(clean_src, "clean.gd")
+	_assert_true(bool(clean_res.get("ok", false)), "clean script passes lint")
+	_assert_eq(int(clean_res.get("errorCount", -1)), 0, "clean script has 0 errors")
+	_assert_eq(int(clean_res.get("warningCount", -1)), 0, "clean script has 0 warnings")
+
+	var bad_src := """extends Node
+static var leaked_counter := 0
+
+func bad_stuff() -> void:
+	var r = get_tree().root
+	var other = get_node("/root/RoomB")
+	add_to_group("players")
+	Engine.set_meta("global_key", 1)
+	var f = FileAccess.open("user://x.txt", FileAccess.WRITE)
+	await get_tree().create_timer(1.0).timeout
+"""
+	var bad_res := WorkersLintCmd.lint_source(bad_src, "bad.gd")
+	_assert_true(not bool(bad_res.get("ok", true)), "bad script fails lint")
+	_assert_eq(int(bad_res.get("errorCount", -1)), 6, "bad script reports 6 errors")
+	_assert_eq(int(bad_res.get("warningCount", -1)), 1, "bad script reports 1 warning (global timer)")
+
+	var strict_res := WorkersLintCmd.lint_source(bad_src, "bad.gd", {"strict": true})
+	_assert_eq(int(strict_res.get("errorCount", -1)), 7, "strict mode promotes warning to error")
+	_assert_eq(int(strict_res.get("warningCount", -1)), 0, "strict mode leaves 0 warnings")
+
+	var suppressed_src := """extends Node
+static var ok_here := 1 # wfg-lint-disable-line no-static-var
+# wfg-lint-disable-next-line no-global-groups
+func f() -> void:
+	pass
+# wfg-lint-disable-next-line no-global-groups
+var _unused := add_to_group("ignored")
+"""
+	var sup_res := WorkersLintCmd.lint_source(suppressed_src, "sup.gd")
+	_assert_true(bool(sup_res.get("ok", false)), "inline disable directives suppress matching rules")
+	_assert_eq(int(sup_res.get("errorCount", -1)), 0, "suppressed script has 0 errors")
+
+	var override_res := WorkersLintCmd.lint_source("static var x := 1\n", "ovr.gd", {"rules": {"no-static-var": "off"}})
+	_assert_true(bool(override_res.get("ok", false)), "rule override 'off' disables rule")
+
+
+func _test_types_cmd() -> void:
+	var jsonc := """{
+		// Single-line comment
+		"name": "demo-worker",
+		/* Block comment */
+		"kv_namespaces": [{"binding": "SESSIONS", "id": "abc"}],
+		"d1_databases": [{"binding": "DB", "database_name": "app"}],
+		"r2_buckets": [{"binding": "MEDIA", "bucket_name": "media"}],
+		"durable_objects": {"bindings": [{"name": "GAME_ACTOR", "class_name": "GameActor"}]},
+		"vars": {"API_URL": "https://example.com"},
+	}"""
+	var stripped := WorkersTypesCmd.strip_jsonc(jsonc)
+	var parsed: Variant = JSON.parse_string(stripped)
+	_assert_true(parsed is Dictionary, "strip_jsonc produces valid JSON")
+
+	var gd := WorkersTypesCmd.render_gdscript(parsed, {
+		"crypto.rsaSign": {"payload": "String"},
+		"ai.run": ["model", "input"],
+	}, "CFBindings")
+	_assert_true(gd.contains("class_name CFBindings"), "emits class_name")
+	_assert_true(gd.contains("static func SESSIONS() -> KVBinding:"), "emits KV binding getter")
+	_assert_true(gd.contains("static func DB() -> D1Binding:"), "emits D1 binding getter")
+	_assert_true(gd.contains("static func MEDIA() -> R2Binding:"), "emits R2 binding getter")
+	_assert_true(gd.contains("static func GAME_ACTOR() -> DOBinding:"), "emits DO binding getter")
+	_assert_true(gd.contains("static func var_api_url() -> Variant:"), "emits var getter")
+	_assert_true(gd.contains("static func call_crypto_rsaSign(payload: String) -> CFPromise:"), "emits typed custom host call")
+	_assert_true(gd.contains("static func call_ai_run(model: Variant, input: Variant) -> CFPromise:"), "emits array-param custom host call")
+
+	var lint_res := WorkersLintCmd.lint_source(gd, "cf_bindings.gd")
+	_assert_true(bool(lint_res.get("ok", false)), "generated cf_bindings.gd passes wfg lint")
+	_assert_eq(int(lint_res.get("warningCount", -1)), 0, "generated cf_bindings.gd has 0 warnings")
+
+
+func _test_build_cmd_lint_integration() -> void:
+	var project_root := WorkersPathUtil.normalize_path(ProjectSettings.globalize_path("res://"))
+	var tmp_dir := project_root.path_join(".tmp_cli_lint_test_%d" % OS.get_process_id())
+	WorkersPathUtil.ensure_dir(tmp_dir.path_join("src"))
+
+	var f_gd := FileAccess.open(tmp_dir.path_join("src/server.gd"), FileAccess.WRITE)
+	f_gd.store_string("extends Node\nstatic var shared := 0\n")
+	f_gd.close()
+
+	var cfg_path := tmp_dir.path_join("godot.worker.json")
+	var cfg := {
+		"runtime": "../runtime/src/index.js",
+		"wasm": "./dist/godot_workers.wasm",
+		"wasmGlue": "./dist/godot_workers.js",
+		"durableObjects": {
+			"Room": {
+				"mainScript": "res://server.gd",
+				"scripts": {
+					"res://server.gd": "./src/server.gd",
+				},
+			},
+		},
+	}
+	var f_cfg := FileAccess.open(cfg_path, FileAccess.WRITE)
+	f_cfg.store_string(JSON.stringify(cfg, "\t"))
+	f_cfg.close()
+
+	var fail_res := WorkersBuildCmd.generate_worker_entry(cfg_path, "", tmp_dir)
+	_assert_true(not bool(fail_res.get("ok", true)), "build fails when server script violates lint rule")
+	_assert_true(not FileAccess.file_exists(tmp_dir.path_join("build/index.js")), "does not emit index.js on lint failure")
+
+	var skip_res := WorkersBuildCmd.generate_worker_entry(cfg_path, "", tmp_dir, {"noLint": true})
+	_assert_true(bool(skip_res.get("ok", false)), "build succeeds with noLint=true")
 
 	WorkersPathUtil.remove_dir_recursive(tmp_dir)
 
