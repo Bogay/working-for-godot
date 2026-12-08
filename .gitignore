@@ -16,6 +16,7 @@ godot/
 # Prebuilt binary artifacts
 *.wasm
 *.wasm.part*
+godot_workers.js
 *.pck
 *.a
 *.o
