@@ -124,6 +124,7 @@ export function defineGodotWorker(config) {
 		}
 		if (sharedRuntime) {
 			const mod = await sharedRuntime.getModule();
+			sharedRuntime.ensureRngReseeded(mod);
 			mod.onSyncHostCall = (reqJson) => handleSyncHostCall(null, env, reqJson, syncHostCalls, null);
 			return mod;
 		}

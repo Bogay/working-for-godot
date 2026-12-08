@@ -82,6 +82,14 @@ export function createSharedGodotRuntime(options) {
 	let modulePromise = null;
 	const mountedScripts = new Set();
 	let httpScriptLoaded = false;
+	let rngReseeded = false;
+
+	function ensureRngReseeded(mod) {
+		if (!rngReseeded && mod && typeof mod._godot_workers_reseed_rng === "function") {
+			rngReseeded = true;
+			mod._godot_workers_reseed_rng();
+		}
+	}
 
 	function ensureScriptsMounted(mod, extraScripts) {
 		if (!extraScripts) {
@@ -135,6 +143,7 @@ export function createSharedGodotRuntime(options) {
 		prewarm: initShared,
 		getModule: initShared,
 		ensureScriptsMounted,
+		ensureRngReseeded,
 		isHttpScriptLoaded: () => httpScriptLoaded,
 	};
 }
@@ -155,6 +164,7 @@ export function createGodotDurableObjectClass(config) {
 		roomPrefix = "/room/",
 		defaultRoom = "default",
 		tickMs = 0,
+		idleTimeoutMs = 0,
 		hibernation = false,
 		onPeerIdentityMethod = "on_peer_authenticated",
 		onAlarmMethod = "on_alarm",
@@ -191,7 +201,9 @@ export function createGodotDurableObjectClass(config) {
 			this.nextPeerId = 2;
 			this.peers = new Map();
 			this.tickTimer = null;
+			this.idleTimer = null;
 			this.tickMs = tickMs;
+			this.idleTimeoutMs = idleTimeoutMs;
 			this.lastStepMs = 0;
 			this.state = {};
 		}
@@ -293,6 +305,7 @@ export function createGodotDurableObjectClass(config) {
 		}
 
 		ensureReady(name) {
+			this._cancelIdleDestroy();
 			this.actorName = sanitizeActorName(name, defaultName);
 			if (!this.readyPromise) {
 				this.readyPromise = this.ctx.blockConcurrencyWhile(async () => {
@@ -301,6 +314,7 @@ export function createGodotDurableObjectClass(config) {
 					let mod = null;
 					if (sharedRuntime && isolation !== "per-actor") {
 						const sharedMod = await sharedRuntime.getModule();
+						sharedRuntime.ensureRngReseeded(sharedMod);
 						if (typeof sharedMod._godot_workers_actor_create === "function") {
 							mod = sharedMod;
 							this.mod = mod;
@@ -471,6 +485,50 @@ export function createGodotDurableObjectClass(config) {
 				clearInterval(this.tickTimer);
 				this.tickTimer = null;
 			}
+			if (!active) {
+				this._scheduleIdleDestroy();
+			}
+		}
+
+		_cancelIdleDestroy() {
+			if (this.idleTimer) {
+				clearTimeout(this.idleTimer);
+				this.idleTimer = null;
+			}
+		}
+
+		_scheduleIdleDestroy() {
+			if (this.idleTimeoutMs <= 0 || this.idleTimer || !this.mod) {
+				return;
+			}
+			this.idleTimer = setTimeout(() => {
+				this.idleTimer = null;
+				const active = this.peers.size > 0 || (shouldKeepTicking ? shouldKeepTicking(this) : false);
+				if (!active) {
+					this.destroy();
+				}
+			}, this.idleTimeoutMs);
+		}
+
+		destroy() {
+			this._cancelIdleDestroy();
+			if (this.tickTimer) {
+				clearInterval(this.tickTimer);
+				this.tickTimer = null;
+			}
+			if (this.mod) {
+				if (this.useMultiActor && this.actorId > 0 && typeof this.mod._godot_workers_actor_destroy === "function") {
+					this.mod._godot_workers_actor_destroy(this.actorId);
+				}
+				if (this.evBuf) {
+					this.mod._free(this.evBuf);
+					this.evBuf = 0;
+				}
+			}
+			this.actorId = 0;
+			this.useMultiActor = false;
+			this.mod = null;
+			this.readyPromise = null;
 		}
 
 		async alarm() {

@@ -17,6 +17,9 @@ const { createSharedGodotRuntime, createGodotDurableObjectClass } = await import
 function createMockEmscriptenFactory({ multiActor = true } = {}) {
 	let instantiateCount = 0;
 	let initCount = 0;
+	let reseedCount = 0;
+	const destroyedActors = [];
+	const freedPtrs = [];
 	const mounted = [];
 	const precompiled = [];
 	let httpLoaded = null;
@@ -40,7 +43,9 @@ function createMockEmscriptenFactory({ multiActor = true } = {}) {
 				allocPtr += Math.max(16, (n + 7) & ~7);
 				return p;
 			},
-			_free() {},
+			_free(p) {
+				if (p) freedPtrs.push(p);
+			},
 			UTF8ToString(ptr) {
 				return strings.get(ptr) ?? "";
 			},
@@ -49,6 +54,10 @@ function createMockEmscriptenFactory({ multiActor = true } = {}) {
 			},
 			_godot_workers_init() {
 				initCount++;
+				return 0;
+			},
+			_godot_workers_reseed_rng() {
+				reseedCount++;
 				return 0;
 			},
 			_godot_workers_mp_start_server() {
@@ -106,6 +115,10 @@ function createMockEmscriptenFactory({ multiActor = true } = {}) {
 		if (multiActor) {
 			mod._godot_workers_precompile_script = () => 0;
 			mod._godot_workers_actor_create = () => 0;
+			mod._godot_workers_actor_destroy = (actorId) => {
+				destroyedActors.push(actorId);
+				return 0;
+			};
 			mod._godot_workers_actor_step = (actorId) => {
 				actorSteps.set(actorId, (actorSteps.get(actorId) || 0) + 1);
 				return 0;
@@ -125,6 +138,9 @@ function createMockEmscriptenFactory({ multiActor = true } = {}) {
 		stats: () => ({
 			instantiateCount,
 			initCount,
+			reseedCount,
+			destroyedActors,
+			freedPtrs,
 			mounted,
 			precompiled,
 			httpLoaded,
@@ -193,6 +209,14 @@ test("shared pre-warmed runtime hosts multiple isolated actors on one WASM insta
 	assert.equal(r2.envTag, "beta");
 	assert.equal(r1.actorId, 1);
 	assert.equal(r2.actorId, 2);
+	assert.equal(mock.stats().reseedCount, 1, "RNG re-seeded exactly once per isolate on first wake");
+
+	const evBufBefore = a2.evBuf;
+	a2.destroy();
+	assert.deepEqual(mock.stats().destroyedActors, [2], "destroy() calls _godot_workers_actor_destroy");
+	assert.ok(mock.stats().freedPtrs.includes(evBufBefore), "destroy() frees evBuf");
+	assert.equal(a2.actorId, 0);
+	assert.equal(a2.mod, null);
 });
 
 test("falls back cleanly to dedicated per-actor WASM when multi-actor exports are absent", async () => {
