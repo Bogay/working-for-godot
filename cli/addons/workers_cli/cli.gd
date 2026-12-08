@@ -27,6 +27,9 @@ static func dispatch(args: PackedStringArray) -> int:
 	if cmd == "build":
 		return _run_build(rest)
 
+	if cmd == "build-client":
+		return _run_build_client(rest)
+
 	if cmd == "lint":
 		return _run_lint(rest)
 
@@ -72,12 +75,13 @@ Usage:
   wfg <command> [options]
 
 Commands:
-  build   Generate Cloudflare Workers entry module (build/index.js) from godot.worker.json
-  lint    Lint server GDScript files for shared-isolate safety issues
-  types   Generate typed GDScript bindings (cf_bindings.gd) from wrangler.jsonc
-  link    Link static GDExtension archive(s) (.a) against a prebuilt Godot Workers linker kit
-  help    Show this help message
-  version Show CLI version
+  build         Generate Cloudflare Workers entry module (build/index.js) from godot.worker.json
+  build-client  Export Godot Web client and chunk index.wasm for Cloudflare Static Assets
+  lint          Lint server GDScript files for shared-isolate safety issues
+  types         Generate typed GDScript bindings (cf_bindings.gd) from wrangler.jsonc
+  link          Link static GDExtension archive(s) (.a) against a prebuilt Godot Workers linker kit
+  help          Show this help message
+  version       Show CLI version
 
 Run `wfg <command> --help` for command-specific options.""" % VERSION)
 
@@ -339,4 +343,72 @@ Options:
 		int(res["extCount"]),
 		float(res["elapsedSec"]),
 	])
+	return 0
+
+
+static func _run_build_client(args: PackedStringArray) -> int:
+	var cwd := WorkersPathUtil.get_cwd()
+	var opts := {
+		"project": "client",
+		"out": "public",
+		"preset": "Web",
+		"loader": "",
+		"title": "Working for Godot — Web Client",
+		"chunkBytes": WorkersBuildClientCmd.DEFAULT_CHUNK_BYTES,
+	}
+
+	var i := 0
+	while i < args.size():
+		var arg := args[i]
+		if arg == "-h" or arg == "--help":
+			print("""Usage: wfg build-client [options]
+
+Export a Godot Web client and split index.wasm into chunks <= 25 MiB for Cloudflare Static Assets.
+
+Options:
+  --project <dir>    Path to Godot client project directory (default: client)
+  --out <dir>        Output directory for static assets (default: public)
+  --preset <name>    Godot export preset name (default: Web)
+  --loader <file>    Custom HTML loader template (default: built-in chunked loader)
+  --title <text>     Page title for the built-in loader template
+  --chunk-mb <int>   WASM chunk size in MiB (default: 16)
+  --cwd <dir>        Working directory for resolving relative paths""")
+			return 0
+		elif arg == "--project" and i + 1 < args.size():
+			i += 1
+			opts["project"] = args[i]
+		elif arg == "--out" and i + 1 < args.size():
+			i += 1
+			opts["out"] = args[i]
+		elif arg == "--preset" and i + 1 < args.size():
+			i += 1
+			opts["preset"] = args[i]
+		elif arg == "--loader" and i + 1 < args.size():
+			i += 1
+			opts["loader"] = args[i]
+		elif arg == "--title" and i + 1 < args.size():
+			i += 1
+			opts["title"] = args[i]
+		elif arg == "--chunk-mb" and i + 1 < args.size():
+			i += 1
+			opts["chunkBytes"] = max(1, int(args[i])) * 1024 * 1024
+		elif arg == "--cwd" and i + 1 < args.size():
+			i += 1
+			cwd = WorkersPathUtil.resolve_path(cwd, args[i])
+		else:
+			printerr("[wfg build-client] Unknown argument: %s" % arg)
+			return 1
+		i += 1
+
+	var res := WorkersBuildClientCmd.build_web_client(opts, cwd)
+	if not bool(res.get("ok", false)):
+		printerr("[wfg build-client] Error: %s" % str(res.get("error", "unknown")))
+		return 1
+
+	print("[wfg build-client] Client WASM SHA-256: %s (%d chunk(s))" % [str(res["sha256"]), res["parts"].size()])
+	for item in res["files"]:
+		var rel := WorkersPathUtil.relative_path(cwd, str(item["path"]))
+		var sz := int(item["size"])
+		print("  - %s: %d bytes (%.2f MiB)" % [rel, sz, float(sz) / (1024.0 * 1024.0)])
+	print("[wfg build-client] Build complete (all assets <= 25 MiB).")
 	return 0

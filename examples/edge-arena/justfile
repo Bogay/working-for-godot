@@ -5,7 +5,7 @@ fetch-template:
     python3 scripts/fetch-web-template.py
 
 build-client:
-    node scripts/build-web-client.mjs
+    just -f ../../justfile wfg build-client --cwd "{{justfile_directory()}}" --project client --out public/play --loader scripts/web_loader.html
 
 dev:
     wrangler dev

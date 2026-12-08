@@ -31,6 +31,7 @@ func _run_all() -> void:
 	_test_build_cmd()
 	_test_build_cmd_lint_integration()
 	_test_build_cmd_embedded_runtime()
+	_test_build_client_cmd()
 	_test_embedded_runtime_in_sync()
 	_test_link_cmd_helpers()
 	_test_linker_kit_manifest()
@@ -302,3 +303,56 @@ func _test_linker_kit_manifest() -> void:
 	_assert_true(libs.size() > 0, "manifest has static archives")
 	for rel_lib in libs:
 		_assert_true(FileAccess.file_exists(kit_dir.path_join(str(rel_lib))), "archive exists: %s" % str(rel_lib))
+
+
+func _test_build_client_cmd() -> void:
+	var project_root := WorkersPathUtil.normalize_path(ProjectSettings.globalize_path("res://"))
+	var tmp_dir := project_root.path_join(".tmp_cli_client_test_%d" % OS.get_process_id())
+	WorkersPathUtil.ensure_dir(tmp_dir)
+
+	var html_f := FileAccess.open(tmp_dir.path_join("index.html"), FileAccess.WRITE)
+	html_f.store_string('<script>const GODOT_CONFIG = {"executable":"index","fileSizes":{"index.pck":123}};</script>')
+	html_f.close()
+
+	var wasm_bytes := PackedByteArray()
+	wasm_bytes.resize(100)
+	for i in range(100):
+		wasm_bytes[i] = i % 256
+	var wasm_f := FileAccess.open(tmp_dir.path_join("index.wasm"), FileAccess.WRITE)
+	wasm_f.store_buffer(wasm_bytes)
+	wasm_f.close()
+
+	var res := WorkersBuildClientCmd.chunk_and_package(tmp_dir, {
+		"chunkBytes": 40,
+		"title": "Test Web App",
+		"assetLimitBytes": 1024 * 1024,
+	})
+	_assert_true(bool(res.get("ok", false)), "chunk_and_package succeeds: %s" % str(res.get("error", "")))
+	_assert_eq(int(res.get("totalWasmBytes", 0)), 100, "reports total WASM size")
+	_assert_eq(res.get("parts", []), ["index.wasm.part00", "index.wasm.part01", "index.wasm.part02"], "splits WASM into 3 chunks")
+	_assert_true(not FileAccess.file_exists(tmp_dir.path_join("index.wasm")), "removes original unchunked index.wasm")
+	_assert_eq(FileAccess.get_file_as_bytes(tmp_dir.path_join("index.wasm.part00")).size(), 40, "part00 is 40 bytes")
+	_assert_eq(FileAccess.get_file_as_bytes(tmp_dir.path_join("index.wasm.part02")).size(), 20, "part02 is 20 bytes")
+
+	var out_html := FileAccess.get_file_as_string(tmp_dir.path_join("index.html"))
+	_assert_true(out_html.contains("<title>Test Web App</title>"), "injects custom title")
+	_assert_true(out_html.contains('"executable":"index"'), "injects GODOT_CONFIG")
+	_assert_true(out_html.contains('"index.wasm.part02"'), "injects chunk manifest")
+	_assert_true(out_html.contains("const WASM_TOTAL_SIZE = 100;"), "injects total WASM size")
+
+	# Asset size cap enforcement
+	var html_f2 := FileAccess.open(tmp_dir.path_join("index.html"), FileAccess.WRITE)
+	html_f2.store_string('<script>const GODOT_CONFIG = {"executable":"index"};</script>')
+	html_f2.close()
+	var wasm_f2 := FileAccess.open(tmp_dir.path_join("index.wasm"), FileAccess.WRITE)
+	wasm_f2.store_buffer(wasm_bytes)
+	wasm_f2.close()
+	var cap_res := WorkersBuildClientCmd.chunk_and_package(tmp_dir, {
+		"chunkBytes": 40,
+		"assetLimitBytes": 10,
+	})
+	_assert_true(not bool(cap_res.get("ok", true)), "rejects assets exceeding Cloudflare limit")
+
+	_assert_eq(WorkersCli.dispatch(PackedStringArray(["build-client", "--help"])), 0, "wfg build-client --help exits 0")
+
+	WorkersPathUtil.remove_dir_recursive(tmp_dir)

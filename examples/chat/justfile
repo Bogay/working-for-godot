@@ -2,7 +2,7 @@ default:
     @just --list
 
 build-client:
-    node scripts/build-web-client.mjs
+    just -f ../../justfile wfg build-client --cwd "{{justfile_directory()}}" --project client --out public --title "Workers Chat — Godot 4 + Cloudflare Durable Objects"
 
 dev:
     wrangler dev
