@@ -1,6 +1,7 @@
 class_name DataClass
 extends RefCounted
 
+# wfg-lint-disable-next-line no-static-var — immutable script reflection metadata cache
 static var _schema_cache: Dictionary = {} # Script -> Array[Dictionary]
 
 

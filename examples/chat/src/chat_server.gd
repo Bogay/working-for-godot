@@ -12,6 +12,7 @@ var next_msg_id: int = 1
 var roster_version: int = 0
 var history: Array = []          # Array[ChatMessage]
 var history_dirty: bool = false
+var _sql_ready: bool = false
 
 # peer_id -> ChatMember
 var members: Dictionary = {}
@@ -22,8 +23,43 @@ var rate_limits: Dictionary = {}
 
 
 func _ready() -> void:
+	_init_sqlite()
 	multiplayer.peer_connected.connect(_on_peer_connected)
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
+
+
+func _init_sqlite() -> void:
+	if _sql_ready:
+		return
+	_sql_ready = true
+	CFStorage.sql("CREATE TABLE IF NOT EXISTS chat_history (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+	var rows := CFStorage.sql("SELECT id, payload FROM chat_history ORDER BY id ASC")
+	if rows.is_empty():
+		return
+	history.clear()
+	var max_id := 0
+	for row in rows:
+		var parsed: Variant = JSON.parse_string(String(row.get("payload", "")))
+		if parsed is Dictionary:
+			var msg = ChatMessageScript.new(parsed as Dictionary)
+			history.append(msg)
+			if msg.id > max_id:
+				max_id = msg.id
+	while history.size() > MAX_HISTORY:
+		history.pop_front()
+	next_msg_id = maxi(next_msg_id, max_id + 1)
+	history_dirty = false
+
+
+func on_http_fetch(_req_json: String) -> String:
+	return JSON.stringify({
+		"status": 200,
+		"body": {
+			"room": room_name,
+			"peers": members.size(),
+			"state": JSON.parse_string(get_state_json()),
+		},
+	})
 
 
 func set_room_name(name_str: String) -> String:
@@ -255,6 +291,13 @@ func _push_history(msg) -> void:
 	while history.size() > MAX_HISTORY:
 		history.pop_front()
 	history_dirty = true
+	CFStorage.sql(
+		"INSERT OR REPLACE INTO chat_history (id, payload) VALUES (?, ?)",
+		[int(msg.id), JSON.stringify(msg.to_dict())]
+	)
+	if history.size() >= MAX_HISTORY:
+		var min_id := int(history[0].id)
+		CFStorage.sql("DELETE FROM chat_history WHERE id < ?", [min_id])
 
 
 func _broadcast_message(msg) -> void:

@@ -1,0 +1,45 @@
+{
+  "runtime": "../../runtime/src/index.js",
+  "wasm": "../edge-arena/src/godot_workers.wasm",
+  "wasmGlue": "../edge-arena/src/godot_workers.js",
+  "outFile": "build/index.js",
+  "httpScript": "./src/worker.gd",
+  "httpRouter": true,
+  "scripts": {
+    "res://wfg/router/route_match.gd": "../../runtime/gdscript/router/route_match.gd",
+    "res://wfg/router/route_location.gd": "../../runtime/gdscript/router/route_location.gd",
+    "res://wfg/router/http_request.gd": "../../runtime/gdscript/router/http_request.gd",
+    "res://wfg/router/http_response.gd": "../../runtime/gdscript/router/http_response.gd",
+    "res://wfg/router/route_context.gd": "../../runtime/gdscript/router/route_context.gd",
+    "res://wfg/router/app_router.gd": "../../runtime/gdscript/router/app_router.gd",
+    "res://wfg/adapters/workers_adapter.gd": "../../runtime/gdscript/adapters/workers_adapter.gd",
+    "res://app.gd": "./src/app.gd"
+  },
+  "auth": {
+    "preset": "jwt",
+    "secretEnv": "JWT_SECRET",
+    "queryParam": "token",
+    "allowGuest": true
+  },
+  "spaFallback": {
+    "prefix": "/",
+    "indexPath": "/index.html"
+  },
+  "durableObjects": {
+    "GodotActor": {
+      "binding": "GODOT_ACTOR",
+      "prefix": "/room/",
+      "defaultName": "lobby",
+      "tickMs": 0,
+      "mainScript": "res://chat_server.gd",
+      "initMethod": "set_room_name",
+      "httpMethod": "on_http_fetch",
+      "scripts": {
+        "res://addons/ui_router/data/data_class.gd": "./client/addons/ui_router/data/data_class.gd",
+        "res://shared/chat_message.gd": "./shared/chat_message.gd",
+        "res://shared/chat_member.gd": "./shared/chat_member.gd",
+        "res://chat_server.gd": "./src/chat_server.gd"
+      }
+    }
+  }
+}
