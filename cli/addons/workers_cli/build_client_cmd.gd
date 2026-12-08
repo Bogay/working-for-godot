@@ -2,8 +2,34 @@ class_name WorkersBuildClientCmd
 extends RefCounted
 
 const DEFAULT_LOADER_TEMPLATE := "res://addons/workers_cli/templates/web_loader.html"
+const FETCH_TEMPLATE_SCRIPT := "res://addons/workers_cli/scripts/fetch_web_template.py"
 const DEFAULT_CHUNK_BYTES := 16 * 1024 * 1024 # 16 MiB chunks (under 25 MiB Cloudflare asset cap)
 const CF_ASSET_LIMIT_BYTES := 25 * 1024 * 1024
+
+
+static func _default_template_dir(godot_bin: String) -> String:
+	var ver := Engine.get_version_info()
+	var ver_folder := "%d.%d.%d.%s" % [int(ver.get("major", 4)), int(ver.get("minor", 7)), int(ver.get("patch", 2)), str(ver.get("status", "stable"))]
+	var bin_dir := godot_bin.get_base_dir()
+	if FileAccess.file_exists(bin_dir.path_join("._sc_")) or FileAccess.file_exists(bin_dir.path_join("_sc_")):
+		return bin_dir.path_join("editor_data/export_templates").path_join(ver_folder)
+	return OS.get_data_dir().path_join("godot/export_templates").path_join(ver_folder)
+
+
+static func ensure_web_template(godot_bin: String, target_dir_override: String = "") -> Dictionary:
+	var target_dir := target_dir_override if not target_dir_override.is_empty() else _default_template_dir(godot_bin)
+	var tpl_zip := target_dir.path_join("web_nothreads_release.zip")
+	if FileAccess.file_exists(tpl_zip):
+		return {"ok": true, "cached": true, "targetDir": target_dir}
+
+	var script_abs := ProjectSettings.globalize_path(FETCH_TEMPLATE_SCRIPT)
+	var ver := Engine.get_version_info()
+	var tag := "%d.%d.%d-%s" % [int(ver.get("major", 4)), int(ver.get("minor", 7)), int(ver.get("patch", 2)), str(ver.get("status", "stable"))]
+	var out: Array = []
+	var rc := OS.execute("python3", PackedStringArray([script_abs, "--version", tag, "--target-dir", target_dir]), out, true)
+	if rc != 0:
+		return {"ok": false, "error": "Failed to fetch web template (exit=%d):\n%s" % [rc, "\n".join(out)]}
+	return {"ok": true, "cached": false, "targetDir": target_dir}
 
 
 static func _sha256_hex(bytes: PackedByteArray) -> String:
@@ -171,6 +197,11 @@ static func build_web_client(opts: Dictionary, cwd: String = "") -> Dictionary:
 
 	if not FileAccess.file_exists(project_dir.path_join("project.godot")):
 		return {"ok": false, "error": "Godot project not found at %s" % project_dir}
+
+	if bool(opts.get("fetchTemplate", false)):
+		var tpl_res := ensure_web_template(godot_bin, str(opts.get("templateDir", "")))
+		if not bool(tpl_res.get("ok", false)):
+			return tpl_res
 
 	WorkersPathUtil.remove_dir_recursive(out_dir)
 	var mk_err := WorkersPathUtil.ensure_dir(out_dir)

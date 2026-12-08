@@ -355,6 +355,7 @@ static func _run_build_client(args: PackedStringArray) -> int:
 		"loader": "",
 		"title": "Working for Godot — Web Client",
 		"chunkBytes": WorkersBuildClientCmd.DEFAULT_CHUNK_BYTES,
+		"fetchTemplate": false,
 	}
 
 	var i := 0
@@ -372,6 +373,7 @@ Options:
   --loader <file>    Custom HTML loader template (default: built-in chunked loader)
   --title <text>     Page title for the built-in loader template
   --chunk-mb <int>   WASM chunk size in MiB (default: 16)
+  --fetch-template   Auto-download missing Godot Web export template via HTTP Range
   --cwd <dir>        Working directory for resolving relative paths""")
 			return 0
 		elif arg == "--project" and i + 1 < args.size():
@@ -392,6 +394,8 @@ Options:
 		elif arg == "--chunk-mb" and i + 1 < args.size():
 			i += 1
 			opts["chunkBytes"] = max(1, int(args[i])) * 1024 * 1024
+		elif arg == "--fetch-template":
+			opts["fetchTemplate"] = true
 		elif arg == "--cwd" and i + 1 < args.size():
 			i += 1
 			cwd = WorkersPathUtil.resolve_path(cwd, args[i])
